@@ -23,10 +23,15 @@ def _normalize_database_url(database_url: str) -> str:
 def get_engine():
     if not settings.database_url:
         raise RuntimeError("DATABASE_URL not configured.")
+    database_url = _normalize_database_url(settings.database_url)
+    connect_args = {}
+    if database_url.startswith("postgresql+psycopg://"):
+        connect_args["connect_timeout"] = settings.database_connect_timeout_seconds
     return create_engine(
-        _normalize_database_url(settings.database_url),
+        database_url,
         pool_pre_ping=True,
         future=True,
+        connect_args=connect_args,
     )
 
 

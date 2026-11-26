@@ -213,7 +213,7 @@ async def get_status() -> StatusResponse:
 
     connections.extend(_check_state_stores())
 
-    overall_ok = all(item.active for item in connections)
+    overall_ok = all(item.active or not item.configured for item in connections)
 
     return StatusResponse(
         app_name=settings.app_name,

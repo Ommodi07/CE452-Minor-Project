@@ -19,8 +19,12 @@ number — this is standard endnote-style numbering, not per-section.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
+from time import perf_counter
+from urllib.parse import urlparse
 
+from app.core.config import settings
 from app.graph.prompts.writer import WRITER_SYSTEM_PROMPT, build_writer_prompt
 from app.graph.state import GraphState
 from app.models.schemas import (
@@ -69,8 +73,11 @@ class _CitationRegistry:
             doc = self._docs_by_id.get(doc_id)
             if doc is None:
                 continue
-            flags = f" _({', '.join(doc.quality_flags)})_" if doc.quality_flags else ""
-            lines.append(f"{number}. [{doc.title}]({doc.url}){flags}")
+            domain = urlparse(doc.url).netloc.lower().removeprefix("www.")
+            source_type = doc.source_type.value.replace("_", " ").title()
+            lines.append(
+                f"{number}. [{doc.title}]({doc.url}) — {domain} ({source_type}) | {doc.url}"
+            )
         return "\n".join(lines)
 
     def citations_dict(self) -> dict[str, SourceDoc]:
@@ -90,7 +97,11 @@ def _render_claim_line(claim: VerifiedClaim, registry: _CitationRegistry) -> str
         )
 
     if claim.verification_status == VerificationStatus.UNVERIFIED:
-        return f"- {claim.claim_text} {supporting_marks} *(unverified — single source)*"
+        if len(supporting_ids) >= 2:
+            return f"- **✓ Corroborated:** {claim.claim_text} {supporting_marks}"
+        if len(supporting_ids) == 1:
+            return f"- {claim.claim_text} {supporting_marks} *(Single-source finding)*"
+        return f"- {claim.claim_text} *(Unverified)*"
 
     # CORROBORATED
     return f"- {claim.claim_text} {supporting_marks}"
@@ -100,7 +111,11 @@ def _render_section(sub_question: SubQuestion, claims: list[VerifiedClaim], regi
     if not claims:
         content = "_No verified claims were found for this sub-question._"
     else:
-        content = "\n".join(_render_claim_line(c, registry) for c in claims)
+        content = (
+            "The available evidence for this question indicates the following "
+            "findings:\n\n"
+            + "\n".join(_render_claim_line(c, registry) for c in claims)
+        )
 
     return ReportSection(
         heading=sub_question.question_text,
@@ -118,7 +133,8 @@ def _fallback_executive_summary(
     total = len(verified_claims)
 
     summary = (
-        f"This report is based on {total} claim(s): "
+        f"This report synthesizes {total} finding(s) ({total} claim(s)) across the investigated "
+        f"research angles: "
         f"{counts[VerificationStatus.CORROBORATED]} corroborated by multiple independent sources, "
         f"{counts[VerificationStatus.DISPUTED]} disputed by conflicting sources, and "
         f"{counts[VerificationStatus.UNVERIFIED]} unverified (single source only)."
@@ -144,10 +160,11 @@ def _assemble_markdown(report: Report, sections_markdown: list[str], references_
 
 
 async def writer_node(state: GraphState) -> dict:
+    started_at = perf_counter()
     original_query = state["original_query"]
     sub_questions = state.get("sub_questions", [])
     verified_claims = state.get("verified_claims", [])
-    open_questions = state.get("open_questions", [])
+    raw_open_questions = state.get("open_questions", [])
     docs_by_id = {doc.id: doc for doc in state.get("source_docs", [])}
 
     registry = _CitationRegistry(docs_by_id)
@@ -155,6 +172,13 @@ async def writer_node(state: GraphState) -> dict:
     claims_by_sub_question: dict[str, list[VerifiedClaim]] = {}
     for c in verified_claims:
         claims_by_sub_question.setdefault(c.sub_question_id, []).append(c)
+    open_questions = [
+        question for question in raw_open_questions
+        if not any(
+            sq.question_text == question and claims_by_sub_question.get(sq.id)
+            for sq in sub_questions
+        )
+    ]
 
     sections: list[ReportSection] = []
     sections_markdown: list[str] = []
@@ -167,9 +191,26 @@ async def writer_node(state: GraphState) -> dict:
     llm_client = build_llm_client()
     if llm_client.is_configured:
         try:
-            executive_summary = await llm_client.complete(
-                system_prompt=WRITER_SYSTEM_PROMPT,
-                user_prompt=build_writer_prompt(original_query, sub_questions, verified_claims, open_questions),
+            executive_summary = await asyncio.wait_for(
+                llm_client.complete(
+                    system_prompt=WRITER_SYSTEM_PROMPT,
+                    user_prompt=build_writer_prompt(
+                        original_query, sub_questions, verified_claims, open_questions
+                    ),
+                ),
+                timeout=settings.writer_timeout_seconds,
+            )
+        except asyncio.TimeoutError:
+            logger.warning(
+                "Writer executive summary timed out after %.1f seconds; "
+                "returning deterministic report",
+                settings.writer_timeout_seconds,
+            )
+            errors.append(
+                "writer: executive summary timed out, used deterministic summary"
+            )
+            executive_summary = _fallback_executive_summary(
+                verified_claims, open_questions
             )
         except Exception as exc:  # noqa: BLE001
             logger.warning("Writer executive summary LLM call failed, using fallback: %s", exc)
@@ -184,11 +225,18 @@ async def writer_node(state: GraphState) -> dict:
         executive_summary=executive_summary,
         sections=sections,
         citations=registry.citations_dict(),
-        limitations=open_questions,
+        limitations=[
+            f"Insufficient primary sources were retrieved for: {question}."
+            for question in open_questions
+        ],
     )
     report.markdown = _assemble_markdown(report, sections_markdown, registry.references_markdown())
 
     result: dict = {"report": report, "status": "done"}
     if errors:
         result["errors"] = errors
+    logger.info(
+        "writer completed sections=%d verified_claims=%d errors=%d elapsed_ms=%.1f",
+        len(sections), len(verified_claims), len(errors), (perf_counter() - started_at) * 1000,
+    )
     return result

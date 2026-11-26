@@ -1,156 +1,282 @@
 # AI Research Analyst Backend
 
-## 1. Problem Statement
+An AI-assisted research backend that turns a broad research question into a
+source-backed report. It is designed to reduce the manual work of decomposing
+a question, collecting evidence, extracting claims, checking whether claims
+are corroborated or disputed, and producing a readable report with citations.
 
-Researching a topic manually is slow and difficult to verify. A researcher must
-break a broad question into smaller questions, find information from multiple
-sources, compare claims, identify missing evidence, and finally organize the
-results into a readable report. Repeating these steps for every topic also makes
-the process inconsistent and difficult to scale.
+This repository contains the backend prototype. It exposes a FastAPI API and
+uses LangGraph to coordinate the research workflow.
 
-## 2. Proposed Solution
+## What problem it solves
 
-This project provides a FastAPI backend for an AI-assisted research analyst.
-It uses a LangGraph workflow containing specialized agents:
+Single-prompt research answers are difficult to verify: they may miss relevant
+angles, mix unsupported claims with evidence, or hide conflicting sources.
+This project addresses that problem with a repeatable pipeline that:
 
-1. **Planner** breaks the user's question into focused sub-questions.
-2. **Researcher** searches the web, fetches relevant information, extracts
-   sources and claims, and can store source embeddings in Chroma.
-3. **Critic** reviews the collected evidence, identifies gaps, and requests
-   targeted additional research when needed.
-4. **Writer** combines the evidence into an executive summary, report sections,
-   citations, and limitations.
+- decomposes one question into several research angles;
+- searches independently for each sub-question;
+- associates claims with the source snippets that support them;
+- checks evidence across different domains;
+- retries weak or unresolved sub-questions with refined queries; and
+- renders every claim with explicit corroborated, disputed, or unverified
+  status and source references.
 
-The workflow is designed to improve research quality by using multiple research
-tasks and a review loop instead of asking one model to produce an answer in a
-single step. The loop has a configurable maximum iteration count so that a
-request cannot run indefinitely.
+It is an evidence-organizing assistant, not an autonomous fact-checking
+authority. Reports should be reviewed by a human before use in academic,
+legal, medical, financial, or other high-impact contexts.
 
-## 3. Current Functionality
+## Current implementation
 
-### Research workflow
+### Main components
 
-- Runs the Planner -> Researcher(s) -> Critic -> Writer graph.
-- Fans out research work across planned sub-questions and joins the results.
-- Performs targeted re-research when the critic detects evidence gaps.
-- Returns a structured report with a title, executive summary, sections,
-  citations, limitations, and Markdown output.
-- Uses Gemini as the primary LLM provider, with configuration for Groq.
-- Uses DuckDuckGo search and web fetching tools for source collection.
-- Supports Chroma source-document indexing and retrieval configuration.
-- Returns a static fallback report when the live research providers fail.
+| Component | Responsibility |
+|---|---|
+| FastAPI | HTTP API, CORS, request logging, health and status endpoints |
+| LangGraph | Stateful workflow, parallel fan-out/fan-in, retry routing |
+| Gemini | Primary LLM for planning, claim extraction, critique, refinement, and summary |
+| Groq | Optional fallback LLM when Gemini is unavailable or fails |
+| DuckDuckGo (`ddgs`) | Web search source discovery |
+| Chroma | Optional persistent source-document vector store |
+| PostgreSQL | Optional report/session persistence |
+| Supabase Auth | Signup, signin, token refresh/revocation, email verification, and password reset |
+| python-docx | DOCX report export |
 
-### API and persistence
+The backend falls back to in-memory report/session stores when
+`DATABASE_URL` is not configured. The vector store is optional. Missing
+providers are recorded as warnings and generally result in a degraded report
+instead of an unavailable API.
 
-- `GET /health` provides a basic health check.
-- `POST /research` runs a research request synchronously.
-- `POST /sessions` creates a research session.
-- `GET /sessions/{session_id}` retrieves saved session state.
-- `GET /stream/{session_id}` sends Server-Sent Events while a saved result is
-  being awaited.
-- `GET /research/{job_id}/export` downloads a completed report as a DOCX file.
-- `GET /status` checks the configuration and availability of major dependencies.
-- Sessions and reports can be persisted through the configured stores.
-- CORS is configured for a frontend running at `http://localhost:3000` by
-  default.
-
-### Workflow shape
+## End-to-end pipeline
 
 ```text
-START -> planner -> researcher(s) -> critic -> writer -> END
-                                      ^          |
-                                      +----------+
-                                  targeted retry
+POST /research
+      |
+      v
+  Planner
+  - LLM generates 4-6 typed SubQuestions
+  - fallback questions are used if no LLM is configured
+      |
+      v
+  Parallel Researchers (one per SubQuestion)
+  - API registry lookup when applicable
+  - DuckDuckGo search
+  - URL/content deduplication
+  - source-type and quality heuristics
+  - optional Chroma upsert
+  - LLM claim extraction, or snippet-based fallback claims
+      |
+      v
+  Critic
+  - sees merged sources and claims from all branches
+  - asks the LLM to report supporting/contradicting evidence
+  - deterministic classification:
+      2+ distinct supporting domains -> CORROBORATED
+      any contradiction -> DISPUTED
+      otherwise -> UNVERIFIED
+  - flags weak sub-questions and creates refined search queries
+      |
+      +---- targeted Researcher retry while iteration_count < max_iterations
+      |       (only flagged sub-questions are re-searched)
+      |
+      v
+  Writer
+  - creates one section per planned sub-question
+  - deterministically renders all verified claims and citations
+  - uses the LLM only for the executive summary
+  - produces structured Report plus Markdown
+      |
+      v
+  Save report/session state -> return API response
 ```
 
-## 4. Setup and Usage
+The default `DEFAULT_MAX_ITERATIONS` is `2`. The loop is bounded, so a
+request cannot retry indefinitely. `source_docs`, `claims`, and `errors` use
+additive LangGraph reducers because researcher branches write them in parallel;
+other state fields use normal last-write behavior.
 
-### Requirements
+## Evidence and report behavior
 
-- Python 3.11 or newer
-- A Gemini API key, or the configured alternative LLM provider
-- PostgreSQL when database persistence is required
-- Chroma storage when vector retrieval is required
+1. Search results become `SourceDoc` records containing URL, title, snippet,
+   source type, publication date, quality flags, and credibility score.
+2. URLs are normalized to remove tracking parameters and cosmetic differences.
+   Near-identical snippets are also deduplicated within each researcher
+   branch.
+3. Source type is inferred from domain patterns such as `.gov`, `.edu`,
+   academic publishers, major news sites, and blogs.
+4. Quality scoring currently uses lightweight heuristics: missing dates,
+   unknown authors, illustrative content-farm domains, and a small trust boost
+   for government/academic domains.
+5. The critic does not trust a model-provided verdict. It calculates the
+   verification status from the evidence URLs and source credibility.
+6. The writer assigns stable citation numbers in first-use order. Disputed
+   claims remain in the report and show both supporting and contradicting
+   citations; they are not silently removed.
+7. If an LLM is unavailable, deterministic planner/claim/critic/writer
+   fallbacks keep the workflow runnable, but evidence quality is lower and
+   warnings are returned.
 
-### Installation
+## API surface
 
-```bash
-pip install -e ".[dev]"
-```
+Base URL during development: `http://127.0.0.1:8000`
 
-Create a local environment file from `.env.example` and configure at least the
-LLM credentials. Set `DATABASE_URL` and `CHROMA_PATH` when persistence and
-vector storage are enabled.
+| Method | Path | Purpose |
+|---|---|---|
+| GET | `/health` | Basic service health |
+| GET | `/status` | Route inventory and Gemini, database, vector-store, and state-store checks |
+| POST | `/research` | Run the complete research graph synchronously |
+| GET | `/research/{job_id}/export` | Download a saved report as DOCX |
+| POST | `/sessions` | Create a session ID |
+| GET | `/sessions/{session_id}` | Read saved session state |
+| GET | `/stream/{session_id}` | Poll saved state and emit Server-Sent Events |
+| POST | `/auth/signup` | Create a Supabase account |
+| POST | `/auth/signin` | Sign in and receive access/refresh tokens |
+| POST | `/auth/refresh` | Refresh an access token |
+| POST | `/auth/logout` | Revoke the current token |
+| GET | `/auth/me` | Read the authenticated user |
+| GET | `/auth/verify-email` | Check email verification state |
+| POST | `/auth/resend-verification` | Resend verification email |
+| POST | `/auth/forgot-password` | Start password recovery |
+| POST | `/auth/reset-password` | Set a new password |
 
-Start the API with:
-
-```bash
-uvicorn app.main:app --reload
-```
-
-Useful documentation endpoints:
-
-- Swagger UI: `http://127.0.0.1:8000/docs`
-- ReDoc: `http://127.0.0.1:8000/redoc`
-
-Example request:
+Example research request:
 
 ```bash
 curl -X POST http://127.0.0.1:8000/research \
   -H "Content-Type: application/json" \
-  -d '{"query":"Impact of remote work on urban housing markets"}'
+  -d "{\"query\":\"Impact of remote work on urban housing markets\"}"
 ```
 
-The complete endpoint reference is available in [`API.md`](API.md).
+The response contains `session_id`, `status`, `report_ready`, a structured
+`report`, `open_questions`, and `errors`. Normal statuses are `completed`,
+`completed_with_warnings`, and `fallback`.
 
-## 5. Limitations of the Current Version
+See [`API.md`](API.md) for request/response details and
+[`FRONTEND_AUTH_GUIDE.md`](FRONTEND_AUTH_GUIDE.md) for the frontend auth
+contract.
 
-- The research endpoint waits for the complete graph run, so long-running
-  requests can feel slow to clients.
-- The streaming endpoint currently polls persisted session and report state. It
-  does not yet expose true node-by-node LangGraph execution updates.
-- LangGraph PostgreSQL checkpointing is not fully implemented, so interrupted
-  runs cannot reliably resume from their previous graph state.
-- Research quality depends on external LLM, search, and web-fetch providers.
-  Provider outages, rate limits, blocked pages, and incomplete sources can
-  reduce report quality.
-- Source verification and claim comparison are still basic; the critic does
-  not yet provide comprehensive cross-source fact checking.
-- Chroma retrieval is available but is not yet used throughout the workflow as
-  a strong evidence-retrieval layer.
-- The fallback report informs the user that live research failed, but it is not
-  a substitute for a research-backed report.
-- There is no authentication, authorization, per-user quota, or tenant
-  isolation in the current backend.
-- Sessions and reports do not yet provide a complete lifecycle policy for
-  cleanup, versioning, or multiple reports per session.
-- Search results and generated content need human review before being used for
-  academic, legal, medical, financial, or other high-impact decisions.
+## Local setup
 
-## 6. Planned Improvements
+### Requirements
 
-1. Implement a PostgreSQL-backed LangGraph checkpointer for resumable runs and
-   reliable state inspection.
-2. Replace synchronous research execution with background jobs and real
-   `graph.astream()` progress events.
-3. Improve critic behavior with cross-source claim verification, source
-   credibility checks, contradiction detection, and stronger citation mapping.
-4. Use Chroma retrieval more deeply to ground follow-up research and writing in
-   the collected evidence.
-5. Improve writer output with better section grouping, executive-summary
-   synthesis, citation formatting, and duplicate-claim removal.
-6. Add authentication, authorization, rate limiting, usage quotas, and
-   per-user session isolation.
-7. Add production observability, structured metrics, tracing, retry policies,
-   and clearer provider error reporting.
-8. Add report versioning, session cleanup, configurable retention, and support
-   for multiple export formats such as PDF and Markdown files.
-9. Expand automated tests for provider failures, persistence failures,
-   concurrent sessions, streaming behavior, and end-to-end report quality.
+- Python 3.11+
+- Gemini and/or Groq credentials for live LLM behavior
+- PostgreSQL only if durable report/session storage is required
+- Supabase project only if authentication is required
 
-## 7. Project Status
+From the `backend` directory:
 
-The current version is a functional backend prototype. The core graph executes
-end to end and exposes research, persistence, status, streaming, and export
-interfaces, but production hardening, stronger evidence verification, true
-real-time progress, and secure multi-user operation remain future work.
+```bash
+pip install -e ".[dev]"
+copy .env.example .env
+uvicorn app.main:app --reload
+```
+
+On PowerShell, the equivalent environment-file command is:
+
+```powershell
+Copy-Item .env.example .env
+```
+
+Important settings:
+
+```env
+GEMINI_API_KEY=
+GROQ_API_KEY=
+DATABASE_URL=
+CHROMA_PATH=./.chroma
+DEFAULT_MAX_ITERATIONS=2
+WRITER_TIMEOUT_SECONDS=30
+FRONTEND_ORIGIN=http://localhost:3000
+SUPABASE_URL=
+SUPABASE_ANON_KEY=
+AUTH_REDIRECT_URL=http://localhost:3000/auth/callback
+```
+
+If no `DATABASE_URL` is set, data is process-local and is lost on restart.
+If no `CHROMA_PATH` is set, vector indexing is disabled. Supabase credentials
+are not needed for the research graph itself.
+The writer’s optional executive-summary call is bounded by
+`WRITER_TIMEOUT_SECONDS`; if it times out, the already assembled sections and
+citations are returned with a deterministic summary and warning.
+
+Interactive API documentation is available at `/docs` and `/redoc`.
+
+## Repository map
+
+```text
+backend/
+  app/
+    api/routes/       FastAPI route handlers
+    auth/              Supabase authentication service
+    graph/             LangGraph state, nodes, prompts, routing, checkpoint hook
+    models/            Pydantic request and report schemas
+    services/          LLM clients, persistence wrappers, DOCX export
+    tools/             Search, API-provider registry, dedup, quality, Chroma
+    db/                SQLAlchemy database session and repositories
+  tests/               Unit and endpoint tests
+  supabase/schema.sql  Supabase profile/RLS schema
+  API.md               Detailed endpoint reference
+```
+
+## Bottlenecks and known limitations
+
+### Latency and scale
+
+- `POST /research` waits for the entire graph. A normal run includes one
+  planning call, several parallel searches and claim-extraction calls, a
+  critic call, and a writer call. Reflection retries add more search and LLM
+  work.
+- LLM requests share a semaphore of two concurrent requests and use a
+  30-second HTTP timeout with limited retries. This protects the provider but
+  can increase queueing time.
+- Search is external and may be slow, rate-limited, incomplete, or blocked.
+- Chroma embedding/upsert work is performed for every gathered source when
+  enabled. Gemini embeddings add network calls; the local hash embedding
+  fallback is faster but less semantically useful.
+- Near-duplicate content comparison uses pairwise `SequenceMatcher` within a
+  branch, which becomes expensive as the result count grows.
+
+### Correctness and durability
+
+- `web_fetch` is currently a placeholder; the system primarily reasons over
+  search-result snippets rather than fully fetched page content.
+- The API-provider registry has no providers registered by default. Sub-questions
+  requesting structured APIs therefore fall back to web search.
+- Source credibility is heuristic, author metadata is currently unavailable,
+  and content-farm detection is intentionally small.
+- Cross-sub-question source deduplication is computed locally by the critic and
+  writer; the shared reducer retains accumulated branch results.
+- The LangGraph checkpointer is a hook point, but resumable PostgreSQL graph
+  checkpointing is not fully implemented. Persisted session/report state is not
+  the same as a resumable graph execution.
+- The current SSE endpoint polls persisted state once per second for up to
+  120 seconds. It does not expose true node-by-node LangGraph progress, and
+  it cannot make the synchronous `/research` call non-blocking.
+- There is no per-user ownership link between authenticated Supabase users and
+  research sessions/reports, nor rate limiting, quotas, retention, or tenant
+  isolation.
+- Fallback reports are useful diagnostics, but should not be mistaken for
+  source-backed research.
+
+## Tests
+
+From `backend`:
+
+```bash
+pytest
+```
+
+The tests cover graph nodes, fallback behavior, deduplication, quality
+classification, report storage, export behavior, reflection-loop routing, and
+authentication.
+
+## Project status
+
+This is a functional research-analyst backend prototype. The core
+Planner -> parallel Researcher -> Critic/reflection -> Writer flow is
+implemented and testable, with optional persistence, vector indexing,
+authentication, SSE result delivery, and DOCX export. The most important next
+steps for production use are asynchronous job execution with real graph
+streaming, resumable checkpointing, stronger page fetching and source
+verification, and user-scoped authorization/rate limiting.

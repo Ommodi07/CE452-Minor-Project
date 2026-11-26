@@ -204,14 +204,17 @@ def test_citation_markers_are_internal_hyperlinks_to_bookmarks():
     assert 'w:name="ref2"' in xml
 
 
-def test_quality_flags_shown_in_references():
+def test_quality_flags_are_not_shown_in_references():
     doc_a = SourceDoc(
         sub_question_id="sq1", url="https://quora.com/x", title="Q post", snippet="s",
         quality_flags=["content_farm_domain", "no_date"],
     )
     report = _sample_report(citations={doc_a.id: doc_a})
     document = _open_docx(render_report_to_docx(report))
-    assert "content_farm_domain" in _all_text(document)
+    all_text = _all_text(document)
+    assert "content_farm_domain" not in all_text
+    assert "quora.com" in all_text
+    assert "https://quora.com/x" in all_text
 
 
 # ---- Contents list (replaces the old, broken native-TOC-field design) ----

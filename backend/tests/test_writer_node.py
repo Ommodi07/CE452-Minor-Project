@@ -1,3 +1,5 @@
+import asyncio
+
 import pytest
 
 from app.graph.nodes import writer as writer_module
@@ -61,13 +63,16 @@ def test_citation_registry_references_markdown_lists_in_number_order():
     assert lines[1].startswith("2. [A]")
 
 
-def test_citation_registry_includes_quality_flags_in_references():
+def test_citation_registry_shows_source_metadata_without_quality_debug_flags():
     doc = _doc("https://quora.com/x", "Q")
     doc.quality_flags = ["content_farm_domain", "no_date"]
     registry = writer_module._CitationRegistry({doc.id: doc})
     registry.cite(doc.id)
 
-    assert "content_farm_domain" in registry.references_markdown()
+    references = registry.references_markdown()
+    assert "content_farm_domain" not in references
+    assert "quora.com" in references
+    assert "https://quora.com/x" in references
 
 
 # ---- Claim line rendering (the "disputed claims never silently dropped" requirement) ----
@@ -101,7 +106,7 @@ def test_unverified_claim_is_labeled_single_source():
     )
     line = writer_module._render_claim_line(claim, registry)
 
-    assert "unverified" in line.lower()
+    assert "single-source finding" in line.lower()
     assert "[1]" in line
 
 
@@ -168,7 +173,9 @@ async def test_writer_node_notes_sub_questions_with_no_findings():
 
     report = result["report"]
     assert "No verified claims were found" in report.markdown
-    assert sq_gap.question_text in report.limitations
+    assert report.limitations == [
+        "Insufficient primary sources were retrieved for: uncovered question."
+    ]
 
 
 @pytest.mark.asyncio
@@ -201,8 +208,43 @@ async def test_writer_node_falls_back_to_deterministic_summary_on_llm_failure(mo
 
 
 @pytest.mark.asyncio
-async def test_writer_node_falls_back_when_llm_not_configured():
+async def test_writer_node_returns_report_when_summary_times_out(monkeypatch):
+    sub_question = _sub_question("what is X?")
+
+    class _HangingLLMClient(_FakeLLMClient):
+        async def complete(self, *, system_prompt, user_prompt):
+            await asyncio.sleep(60)
+
+    monkeypatch.setattr(
+        writer_module,
+        "build_llm_client",
+        lambda: _HangingLLMClient(),
+    )
+    monkeypatch.setattr(writer_module.settings, "writer_timeout_seconds", 0.01)
+
+    state = {
+        "session_id": "s1",
+        "original_query": "q",
+        "sub_questions": [sub_question],
+        "verified_claims": [],
+        "source_docs": [],
+        "open_questions": [],
+    }
+    result = await writer_module.writer_node(state)
+
+    assert result["status"] == "done"
+    assert result["report"].executive_summary.startswith("This report synthesizes")
+    assert any("timed out" in error for error in result["errors"])
+
+
+@pytest.mark.asyncio
+async def test_writer_node_falls_back_when_llm_not_configured(monkeypatch):
     sub_question = _sub_question()
+    monkeypatch.setattr(
+        writer_module,
+        "build_llm_client",
+        lambda: _FakeLLMClient(configured=False),
+    )
     state = {
         "session_id": "s1", "original_query": "q", "sub_questions": [sub_question],
         "verified_claims": [], "source_docs": [], "open_questions": [],

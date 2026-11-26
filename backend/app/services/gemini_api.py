@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
+import random
 import re
 from dataclasses import dataclass
 
@@ -8,8 +11,19 @@ import httpx
 
 from app.core.config import settings
 
+logger = logging.getLogger(__name__)
+
 _GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
 _GROQ_BASE_URL = "https://api.groq.com/openai/v1"
+_RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
+_MAX_ATTEMPTS = 2
+_RETRY_DELAY_SECONDS = 2.0
+_REQUEST_TIMEOUT_SECONDS = 30.0
+_REQUEST_SEMAPHORE = asyncio.Semaphore(2)
+
+
+async def _sleep_before_retry() -> None:
+    await asyncio.sleep(_RETRY_DELAY_SECONDS + random.uniform(0.0, 1.0))
 
 
 def _extract_text(payload: dict) -> str:
@@ -61,14 +75,36 @@ class GeminiAPIClient:
             raise RuntimeError("GEMINI_API_KEY is not configured.")
 
         url = f"{_GEMINI_BASE_URL}{path}"
-        async with httpx.AsyncClient(timeout=60.0) as client:
-            response = await client.post(
-                url,
-                headers={"x-goog-api-key": self.api_key},
-                json=payload,
-            )
-            response.raise_for_status()
-            return response.json()
+        async with httpx.AsyncClient(timeout=_REQUEST_TIMEOUT_SECONDS) as client:
+            async with _REQUEST_SEMAPHORE:
+                for attempt in range(_MAX_ATTEMPTS):
+                    try:
+                        response = await client.post(
+                            url,
+                            headers={"x-goog-api-key": self.api_key},
+                            json=payload,
+                        )
+                    except httpx.TimeoutException:
+                        if attempt >= _MAX_ATTEMPTS - 1:
+                            raise
+                        logger.warning(
+                            "Gemini request timed out; retrying once before provider fallback"
+                        )
+                        await _sleep_before_retry()
+                        continue
+
+                    if response.status_code not in _RETRYABLE_STATUS_CODES:
+                        response.raise_for_status()
+                        return response.json()
+                    if attempt < _MAX_ATTEMPTS - 1:
+                        logger.warning(
+                            "Gemini returned transient status %s; retrying once before provider fallback",
+                            response.status_code,
+                        )
+                        await _sleep_before_retry()
+
+                response.raise_for_status()
+                return response.json()
 
     async def generate_json(
         self,
@@ -144,10 +180,14 @@ class GroqAPIClient:
         if not self.api_key:
             raise RuntimeError("GROQ_API_KEY is not configured.")
 
+        json_instruction = (
+            "\n\nReturn only a valid JSON object. The response must contain the word JSON "
+            "in this instruction and must not include Markdown fences."
+        ) if json_mode else ""
         payload = {
             "model": self.model,
             "messages": [
-                {"role": "system", "content": system_prompt},
+                {"role": "system", "content": system_prompt + json_instruction},
                 {"role": "user", "content": user_prompt},
             ],
             "temperature": 0.2,
@@ -156,7 +196,7 @@ class GroqAPIClient:
         if json_mode:
             payload["response_format"] = {"type": "json_object"}
 
-        async with httpx.AsyncClient(timeout=60.0) as client:
+        async with httpx.AsyncClient(timeout=_REQUEST_TIMEOUT_SECONDS) as client:
             response = await client.post(
                 f"{_GROQ_BASE_URL}/chat/completions",
                 headers={"Authorization": f"Bearer {self.api_key}"},

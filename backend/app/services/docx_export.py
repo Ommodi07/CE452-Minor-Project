@@ -45,6 +45,7 @@ from __future__ import annotations
 import io
 import itertools
 import re
+from urllib.parse import urlparse
 
 from docx import Document
 from docx.oxml import OxmlElement
@@ -212,10 +213,10 @@ def render_report_to_docx(report: Report) -> bytes:
         _add_bookmark(p, f"ref{n}", next(bookmark_ids))
         p.add_run(f"{n}. ").bold = True
         _add_hyperlink_run(p, doc.title, url=doc.url)
-        if doc.quality_flags:
-            flag_run = p.add_run(f"  ({', '.join(doc.quality_flags)})")
-            flag_run.italic = True
-            flag_run.font.size = Pt(9)
+        domain = urlparse(doc.url).netloc.lower().removeprefix("www.")
+        source_type = doc.source_type.value.replace("_", " ").title()
+        p.add_run(f" — {domain} ({source_type}) | ")
+        _add_hyperlink_run(p, doc.url, url=doc.url)
 
     buffer = io.BytesIO()
     document.save(buffer)

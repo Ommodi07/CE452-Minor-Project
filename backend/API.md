@@ -10,6 +10,7 @@ Interactive documentation:
 
 - Swagger UI: http://127.0.0.1:8000/docs
 - ReDoc: http://127.0.0.1:8000/redoc
+- Frontend auth integration guide: [`FRONTEND_AUTH_GUIDE.md`](FRONTEND_AUTH_GUIDE.md)
 
 ## Endpoints
 
@@ -22,6 +23,75 @@ Interactive documentation:
 | GET | `/sessions/{session_id}` | Retrieve a session |
 | GET | `/status` | Check backend dependencies |
 | GET | `/stream/{session_id}` | Server-sent progress and final report events |
+| POST | `/auth/signup` | Create an account and start email verification |
+| POST | `/auth/signin` | Sign in and receive access/refresh tokens |
+| POST | `/auth/refresh` | Rotate an expired access token |
+| POST | `/auth/logout` | Revoke the current access token |
+| GET | `/auth/me` | Return the authenticated user |
+| GET | `/auth/verify-email` | Confirm the current user has verified email |
+| POST | `/auth/resend-verification` | Resend the verification email |
+| POST | `/auth/forgot-password` | Send a password reset email |
+| POST | `/auth/reset-password` | Set a new password from a recovery token |
+
+## Authentication
+
+Authentication is managed by a free Supabase project. Configure
+`SUPABASE_URL`, `SUPABASE_ANON_KEY`, and `AUTH_REDIRECT_URL` in the backend
+environment. Supabase must also have the frontend callback URL in its Auth URL
+configuration.
+
+The database-side application schema is in
+[`supabase/schema.sql`](supabase/schema.sql). Run it in the Supabase SQL Editor.
+It creates `public.profiles`, references the managed `auth.users` record, and
+enables row-level security so users can only read or update their own profile.
+Do not create a second password or token table in the application database.
+
+### `POST /auth/signup`
+
+```json
+{
+  "email": "user@example.com",
+  "password": "at-least-8-characters"
+}
+```
+
+The response includes a session when email confirmation is disabled. With email
+confirmation enabled, it returns the user and asks the user to check email.
+
+### `POST /auth/signin`
+
+Uses the same body as signup and returns `session.access_token` and
+`session.refresh_token`.
+
+### `POST /auth/refresh`
+
+```json
+{
+  "refresh_token": "supabase-refresh-token"
+}
+```
+
+### `POST /auth/logout`, `GET /auth/me`, and `GET /auth/verify-email`
+
+These endpoints require:
+
+```text
+Authorization: Bearer <supabase-access-token>
+```
+
+The verification endpoint checks the email confirmation state. The email link
+is sent and validated by Supabase; the frontend should pass the resulting access
+token to this endpoint.
+
+### Password recovery
+
+`POST /auth/forgot-password` accepts `{ "email": "user@example.com" }` and
+always returns a generic success message to avoid account enumeration. The
+frontend passes the access token from the recovery callback to
+`POST /auth/reset-password` with `{ "password": "new-password" }`.
+
+`POST /auth/resend-verification` accepts the same email body and delegates
+delivery to Supabase. It also returns a generic message.
 
 ## `GET /health`
 
@@ -84,9 +154,14 @@ Runs the Planner -> Researcher -> Critic -> Writer graph synchronously and retur
 }
 ```
 
-`report` is returned on every completed or fallback response. Use
+`report` is returned on every completed, warning, or fallback response. Use
 `report_ready: true` as the frontend guard before rendering it. The graph's
-internal `done` status is normalized to API status `completed`.
+internal `done` status is normalized to API status `completed` when no errors
+occur, or `completed_with_warnings` when provider/search/parsing fallbacks were
+used or persistence failed. If persistence fails, the completed report is still
+included in this response, but later stream retrieval or export may be
+unavailable. `fallback` indicates that the graph itself failed and a static
+report was returned.
 
 ### `GET /stream/{session_id}`
 
@@ -114,7 +189,7 @@ curl.exe -X POST http://127.0.0.1:8000/research `
 
 ### Status codes
 
-- `200`: Research completed
+- `200`: Research completed, possibly with `status=completed_with_warnings`
 - `422`: Invalid request body
 - `500`: Research graph failed
 

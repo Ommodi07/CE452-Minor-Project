@@ -15,12 +15,14 @@ case they diverge later (e.g. one session producing multiple export jobs).
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.encoders import jsonable_encoder
 from pydantic import BaseModel, Field
+from sqlalchemy.exc import SQLAlchemyError
 
 from app.api.deps import get_graph
 from app.core.config import settings
@@ -75,6 +77,25 @@ def _static_report(session_id: str, query: str, error: Exception) -> Report:
     )
 
 
+def _persist_result(session_id: str, report: Report, state: dict) -> None:
+    get_report_store().save(session_id, report)
+    get_session_store().save(session_id, jsonable_encoder(state))
+
+
+async def _persist_completed_result(
+    session_id: str, report: Report, state: dict
+) -> list[str]:
+    try:
+        await asyncio.to_thread(_persist_result, session_id, report, state)
+    except SQLAlchemyError:
+        logger.exception("Could not persist completed research for session_id=%s", session_id)
+        return [
+            "research: persistence did not complete; the report is included in this response, "
+            "but later retrieval may be unavailable"
+        ]
+    return []
+
+
 @router.post("", response_model=ResearchResponse)
 async def run_research(request: ResearchRequest, graph=Depends(get_graph)) -> ResearchResponse:
     session_id = request.session_id or uuid.uuid4().hex
@@ -93,17 +114,16 @@ async def run_research(request: ResearchRequest, graph=Depends(get_graph)) -> Re
     except Exception as exc:  # noqa: BLE001 - surfaced to client as 500 below
         logger.exception("Graph run failed for session_id=%s", session_id)
         report = _static_report(session_id, request.query, exc)
-        get_report_store().save(session_id, report)
-        get_session_store().save(
-            session_id,
-            {
-                "session_id": session_id,
-                "original_query": request.query,
-                "status": "fallback",
-                "report": jsonable_encoder(report),
-                "open_questions": [request.query],
-                "errors": [f"research: live pipeline failed, used static fallback ({exc})"],
-            },
+        fallback_state = {
+            "session_id": session_id,
+            "original_query": request.query,
+            "status": "fallback",
+            "report": report,
+            "open_questions": [request.query],
+            "errors": [f"research: live pipeline failed, used static fallback ({exc})"],
+        }
+        persistence_errors = await _persist_completed_result(
+            session_id, report, fallback_state
         )
         return ResearchResponse(
             session_id=session_id,
@@ -111,7 +131,7 @@ async def run_research(request: ResearchRequest, graph=Depends(get_graph)) -> Re
             report_ready=True,
             report=report,
             open_questions=[request.query],
-            errors=[f"research: live pipeline failed, used static fallback ({exc})"],
+            errors=[*fallback_state["errors"], *persistence_errors],
         )
 
     report = final_state.get("report")
@@ -129,16 +149,15 @@ async def run_research(request: ResearchRequest, graph=Depends(get_graph)) -> Re
             ],
         }
 
-    if report is not None:
-        get_report_store().save(session_id, report)
+    persistence_errors = await _persist_completed_result(session_id, report, final_state)
 
-    get_session_store().save(session_id, jsonable_encoder(final_state))
-
+    response_errors = [*final_state.get("errors", []), *persistence_errors]
+    response_status = "completed_with_warnings" if response_errors else "completed"
     return ResearchResponse(
         session_id=session_id,
-        status=("completed" if final_state.get("status") == "done" else final_state.get("status", "error")),
+        status=(response_status if final_state.get("status") == "done" else final_state.get("status", "error")),
         report_ready=report is not None,
         report=report,
         open_questions=final_state.get("open_questions", []),
-        errors=final_state.get("errors", []),
+        errors=response_errors,
     )

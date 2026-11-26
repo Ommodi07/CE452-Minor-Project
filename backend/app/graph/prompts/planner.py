@@ -10,7 +10,7 @@ from __future__ import annotations
 from app.models.schemas import ResearchAngle, ResearchMethod
 
 MIN_SUB_QUESTIONS = 2
-MAX_SUB_QUESTIONS = 6
+MAX_SUB_QUESTIONS = 4
 
 _ANGLE_GUIDE = """
 - factual            — core facts, definitions, background needed to understand the topic
@@ -70,8 +70,10 @@ Requirements for the sub-questions you do produce:
 6. Write each sub-question as a complete, self-contained question — it
    should make sense read on its own, without the original query attached.
 
-Call the `emit_sub_questions` tool exactly once with your final answer. Do
-not include any commentary outside the tool call.
+Return a JSON object with exactly this top-level shape:
+{{"sub_questions": [{{"question_text": "...", "rationale": "...", "angle": "factual", "research_method": "web_search", "priority": 1}}]}}
+Use valid JSON, use the enum values exactly as written above, and do not
+include Markdown or commentary outside the JSON object.
 """
 
 

@@ -78,7 +78,6 @@ class SubQuestion(BaseModel):
     # (too many Unverified/Disputed claims). When present, Researcher uses
     # this as the actual search query instead of `question_text` — the
     # sub-question's meaning/angle doesn't change, just the search phrasing.
-    refined_query: Optional[str] = None
     # Set by the Critic's reflection loop when a follow-up Researcher pass is
     # triggered (too many Unverified/Disputed claims, or zero claims at all).
     # `question_text` stays stable (it's what the Critic's loop-back routing
@@ -114,6 +113,7 @@ class Claim(BaseModel):
     claim_text: str
     confidence: float = 0.5
     supporting_excerpt: str = ""
+    supporting_urls: list[str] = Field(default_factory=list)
 
 
 class VerifiedClaim(Claim):

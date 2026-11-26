@@ -18,6 +18,7 @@ This is also the node a Critic-triggered full replan routes back to.
 from __future__ import annotations
 
 import logging
+from time import perf_counter
 
 from app.graph.prompts.planner import (
     MAX_SUB_QUESTIONS,
@@ -88,6 +89,7 @@ def _clamp_and_dedupe(sub_questions: list[SubQuestion], query: str) -> list[SubQ
 
 
 async def planner_node(state: GraphState) -> dict:
+    started_at = perf_counter()
     query = state["original_query"]
     llm_client = build_llm_client()
     errors: list[str] = []
@@ -107,7 +109,7 @@ async def planner_node(state: GraphState) -> dict:
         logger.info("Planner: GEMINI_API_KEY not configured, using fallback sub-questions.")
         sub_questions = _fallback_sub_questions(query)
 
-    sub_questions = _clamp_and_dedupe(sub_questions, query)
+    sub_questions = _clamp_and_dedupe(sub_questions, query)[:4]
 
     result: dict = {
         "sub_questions": sub_questions,
@@ -115,4 +117,8 @@ async def planner_node(state: GraphState) -> dict:
     }
     if errors:
         result["errors"] = errors
+    logger.info(
+        "planner completed sub_questions=%d errors=%d elapsed_ms=%.1f",
+        len(sub_questions), len(errors), (perf_counter() - started_at) * 1000,
+    )
     return result

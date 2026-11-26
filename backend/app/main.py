@@ -7,7 +7,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.requests import Request
 
-from app.api.routes import export, research, sessions, status, stream
+from app.api.routes import auth, export, research, sessions, status, stream
 from app.core.config import settings
 from app.core.logging import configure_logging
 
@@ -56,6 +56,7 @@ app.include_router(export.router)
 app.include_router(sessions.router)
 app.include_router(status.router)
 app.include_router(stream.router)
+app.include_router(auth.router)
 
 
 @app.get("/health")

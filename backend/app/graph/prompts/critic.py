@@ -57,7 +57,10 @@ Rules:
 - You do not decide confirmed/disputed/unverified status yourself — just
   report the evidence (who supports, who contradicts).
 
-Call the `emit_verified_claims` tool exactly once with your final answer.
+Return only valid JSON with this shape:
+{{"claims": [{{"claim_text": "...", "primary_source_url": "exact url", "supporting_source_urls": [], "contradicting_source_urls": [], "critic_notes": "..."}}]}}
+Use exact URLs from the source list. If there are no supported claims, return
+{{"claims": []}}. Do not include Markdown or commentary outside the JSON object.
 """
 
 

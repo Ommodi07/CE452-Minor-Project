@@ -29,8 +29,10 @@ Rules:
 5. `supporting_excerpt` should be a short quote or close paraphrase from the
    source excerpt you were given — not the full excerpt restated.
 
-Call the `emit_claims` tool exactly once with your final answer. If none of
-the sources support any claims, call it with an empty `claims` array.
+Return only valid JSON with this shape:
+{{"claims": [{{"source_url": "exact source url", "claim_text": "...", "confidence": 0.8, "supporting_excerpt": "..."}}]}}
+If none of the sources support any claims, return {{"claims": []}}. Do not
+include Markdown or commentary outside the JSON object.
 """
 
 

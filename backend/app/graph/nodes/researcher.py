@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import logging
 import re
+from time import perf_counter
 
 from app.graph.prompts.researcher import CLAIM_SYSTEM_PROMPT, build_claim_extraction_prompt
 from app.graph.state import GraphState
@@ -37,6 +38,31 @@ _NEWS_PATTERNS = (
     "bbc.co", "theguardian.com", "ft.com", "npr.org",
 )
 _BLOG_PATTERNS = ("medium.com", "substack.com", "blogspot.", "wordpress.com")
+_SEARCH_STOPWORDS = {
+    "a", "an", "and", "are", "associated", "for", "how", "in", "is", "of",
+    "on", "regarding", "terms", "the", "to", "using", "what", "with",
+}
+_LEADING_SEARCH_PHRASES = (
+    "what are the", "what is the", "what is", "how do issues of",
+    "how do", "how does", "how can", "why are", "why does",
+)
+
+
+def to_search_query(question: str, max_keywords: int = 8) -> str:
+    """Reduce a natural-language sub-question to high-signal search terms."""
+    normalized = re.sub(r"\s+", " ", question.strip().rstrip("?!."))
+    lowered = normalized.lower()
+    for phrase in _LEADING_SEARCH_PHRASES:
+        if lowered.startswith(phrase):
+            normalized = normalized[len(phrase):].strip()
+            break
+
+    words = re.findall(r"[A-Za-z0-9][A-Za-z0-9'-]*", normalized)
+    keywords = [
+        word for word in words
+        if word.lower() not in _SEARCH_STOPWORDS and len(word) > 1
+    ]
+    return " ".join(keywords[:max_keywords])
 
 
 def _infer_source_type(url: str) -> SourceType:
@@ -66,6 +92,7 @@ def _fallback_claims(source_docs: list[SourceDoc], sub_question: SubQuestion) ->
                 claim_text=re.sub(r"\s+", " ", doc.snippet).strip()[:280],
                 confidence=0.4,  # low-confidence: unverified heuristic extraction, not LLM-reasoned
                 supporting_excerpt=doc.snippet,
+                supporting_urls=[doc.url],
             )
         )
     return claims
@@ -110,9 +137,22 @@ async def _gather_source_docs(sub_question: SubQuestion) -> tuple[list[SourceDoc
                 sub_question.id, search_query,
             )
         try:
-            raw_results.extend(await web_search(search_query))
+            primary_results = await web_search(search_query)
+            raw_results.extend(primary_results)
+            if not primary_results:
+                compact_query = to_search_query(search_query, max_keywords=5)
+                if compact_query and compact_query != search_query:
+                    logger.info(
+                        "researcher: retrying empty search with compact query=%r",
+                        compact_query,
+                    )
+                    raw_results.extend(await web_search(compact_query))
         except Exception as exc:  # noqa: BLE001
-            logger.warning("web_search failed for sub_question=%s: %s", sub_question.id, exc)
+            logger.warning(
+                "web_search failed for sub_question=%s: %s",
+                sub_question.id,
+                exc,
+            )
             errors.append(f"researcher: web_search failed for '{sub_question.question_text}': {exc}")
 
     source_docs = [
@@ -162,6 +202,7 @@ async def _gather_source_docs(sub_question: SubQuestion) -> tuple[list[SourceDoc
 
 
 async def researcher_node(state: GraphState) -> dict:
+    started_at = perf_counter()
     sub_question: SubQuestion = state["active_sub_question"]  # type: ignore[typeddict-item]
     errors: list[str] = []
 
@@ -173,6 +214,10 @@ async def researcher_node(state: GraphState) -> dict:
         result: dict = {"source_docs": [], "claims": []}
         if errors:
             result["errors"] = errors
+        logger.info(
+            "researcher completed sub_question=%s sources=0 claims=0 errors=%d elapsed_ms=%.1f",
+            sub_question.id, len(errors), (perf_counter() - started_at) * 1000,
+        )
         return result
 
     llm_client = build_llm_client()
@@ -191,7 +236,18 @@ async def researcher_node(state: GraphState) -> dict:
     else:
         claims = _fallback_claims(source_docs, sub_question)
 
+    if not claims:
+        errors.append(
+            "researcher: claim extraction returned no claims, used deterministic source claims"
+        )
+        claims = _fallback_claims(source_docs, sub_question)
+
     result = {"source_docs": source_docs, "claims": claims}
     if errors:
         result["errors"] = errors
+    logger.info(
+        "researcher completed sub_question=%s sources=%d claims=%d errors=%d elapsed_ms=%.1f",
+        sub_question.id, len(source_docs), len(claims), len(errors),
+        (perf_counter() - started_at) * 1000,
+    )
     return result

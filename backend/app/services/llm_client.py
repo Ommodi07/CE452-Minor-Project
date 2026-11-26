@@ -3,10 +3,41 @@ from __future__ import annotations
 
 import logging
 
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
 from app.models.schemas import Claim, ResearchAngle, ResearchMethod, SourceDoc, SubQuestion, VerifiedClaim
 from app.services.gemini_api import GeminiAPIClient, GroqAPIClient, _coerce_json
 
 logger = logging.getLogger(__name__)
+
+
+class _SubQuestionPayload(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    question_text: str = Field(min_length=1)
+    rationale: str = ""
+    angle: ResearchAngle
+    research_method: ResearchMethod
+    priority: int = 2
+
+
+class _ClaimPayload(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    source_url: str = Field(min_length=1)
+    claim_text: str = Field(min_length=1)
+    confidence: float = 0.5
+    supporting_excerpt: str = ""
+
+
+class _EvidencePayload(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    claim_text: str = Field(min_length=1)
+    primary_source_url: str = Field(min_length=1)
+    supporting_source_urls: list[str] = Field(default_factory=list)
+    contradicting_source_urls: list[str] = Field(default_factory=list)
+    critic_notes: str = ""
 
 
 class LLMClient:
@@ -87,17 +118,12 @@ class LLMClient:
             raise RuntimeError("Gemini returned an empty sub-question list.")
 
         sub_questions: list[SubQuestion] = []
-        for item in raw_items:
-            sub_questions.append(
-                SubQuestion(
-                    parent_query=query,
-                    question_text=item["question_text"],
-                    rationale=item.get("rationale", ""),
-                    angle=ResearchAngle(item["angle"]),
-                    research_method=ResearchMethod(item["research_method"]),
-                    priority=int(item.get("priority", 2)),
-                )
-            )
+        for index, item in enumerate(raw_items):
+            try:
+                parsed = _SubQuestionPayload.model_validate(item)
+            except ValidationError as exc:
+                raise RuntimeError(f"Invalid planner item at index {index}: {exc.errors()[0]['msg']}") from exc
+            sub_questions.append(SubQuestion(parent_query=query, **parsed.model_dump()))
         return sub_questions
 
     async def extract_claims(
@@ -118,22 +144,29 @@ class LLMClient:
         )
 
         url_to_doc_id = {doc.url: doc.id for doc in source_docs}
+        docs_by_id = {doc.id: doc for doc in source_docs}
         claims: list[Claim] = []
-        for item in payload.get("claims", []):
-            source_doc_id = url_to_doc_id.get(item.get("source_url"))
+        for index, item in enumerate(payload.get("claims", [])):
+            try:
+                parsed = _ClaimPayload.model_validate(item)
+            except ValidationError as exc:
+                logger.warning("extract_claims: skipping invalid item index=%s: %s", index, exc.errors()[0]["msg"])
+                continue
+            source_doc_id = url_to_doc_id.get(parsed.source_url)
             if source_doc_id is None:
                 logger.warning(
                     "extract_claims: dropping claim with unrecognized source_url=%r",
-                    item.get("source_url"),
+                    parsed.source_url,
                 )
                 continue
             claims.append(
                 Claim(
                     source_doc_id=source_doc_id,
                     sub_question_id=sub_question.id,
-                    claim_text=item["claim_text"],
-                    confidence=float(item.get("confidence", 0.5)),
-                    supporting_excerpt=item.get("supporting_excerpt", ""),
+                    claim_text=parsed.claim_text,
+                    confidence=parsed.confidence,
+                    supporting_excerpt=parsed.supporting_excerpt,
+                    supporting_urls=[docs_by_id[source_doc_id].url],
                 )
             )
         return claims
@@ -154,8 +187,13 @@ class LLMClient:
 
         known_urls = {doc.url for doc in source_docs}
         evidence: list[dict] = []
-        for item in payload.get("claims", []):
-            primary_url = item.get("primary_source_url")
+        for index, item in enumerate(payload.get("claims", [])):
+            try:
+                parsed = _EvidencePayload.model_validate(item)
+            except ValidationError as exc:
+                logger.warning("extract_and_verify_claims: skipping invalid item index=%s: %s", index, exc.errors()[0]["msg"])
+                continue
+            primary_url = parsed.primary_source_url
             if primary_url not in known_urls:
                 logger.warning(
                     "extract_and_verify_claims: dropping claim with unrecognized primary_source_url=%r",
@@ -163,16 +201,16 @@ class LLMClient:
                 )
                 continue
 
-            supporting = [u for u in item.get("supporting_source_urls", []) if u in known_urls]
-            contradicting = [u for u in item.get("contradicting_source_urls", []) if u in known_urls]
+            supporting = [u for u in parsed.supporting_source_urls if u in known_urls]
+            contradicting = [u for u in parsed.contradicting_source_urls if u in known_urls]
 
             evidence.append(
                 {
-                    "claim_text": item["claim_text"],
+                    "claim_text": parsed.claim_text,
                     "primary_source_url": primary_url,
                     "supporting_source_urls": supporting,
                     "contradicting_source_urls": contradicting,
-                    "critic_notes": item.get("critic_notes", ""),
+                    "critic_notes": parsed.critic_notes,
                 }
             )
         return evidence
@@ -206,7 +244,7 @@ class LLMClient:
         text = await self._generate_text(
             system_prompt=system_prompt,
             user_prompt=user_prompt,
-            max_output_tokens=400,
+            max_output_tokens=700,
         )
         if not text:
             raise RuntimeError("Model response contained no text content.")

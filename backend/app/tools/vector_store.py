@@ -71,14 +71,22 @@ class ChromaVectorStore(VectorStore):
         self._collection = self._client.get_or_create_collection(name=settings.chroma_collection)
         self._fallback = _HashEmbeddingFallback()
         self._gemini = GeminiAPIClient()
+        self._embedding_cache: dict[str, list[float]] = {}
 
     async def _embed(self, text: str) -> list[float]:
+        cached = self._embedding_cache.get(text)
+        if cached is not None:
+            return cached
         if self._gemini.is_configured:
             try:
-                return await self._gemini.embed_text(text)
+                embedding = await self._gemini.embed_text(text)
+                self._embedding_cache[text] = embedding
+                return embedding
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Gemini embedding failed, using local fallback: %s", exc)
-        return self._fallback.embed(text)
+        embedding = self._fallback.embed(text)
+        self._embedding_cache[text] = embedding
+        return embedding
 
     async def upsert(self, doc_id: str, text: str, metadata: dict | None = None) -> None:
         chunks = _chunk_text(text)

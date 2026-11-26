@@ -48,8 +48,8 @@ async def test_planner_uses_llm_output_when_within_bounds(monkeypatch):
 
     assert result["status"] == "researching"
     assert "errors" not in result
-    assert len(result["sub_questions"]) == 5
-    assert result["sub_questions"] == llm_output
+    assert len(result["sub_questions"]) == 4
+    assert result["sub_questions"] == llm_output[:4]
 
 
 @pytest.mark.asyncio

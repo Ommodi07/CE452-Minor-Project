@@ -45,8 +45,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from time import perf_counter
 from statistics import mean
-from urllib.parse import urlparse
+from urllib.parse import urlparse, unquote
 
 from app.graph.prompts.critic import CRITIC_SYSTEM_PROMPT, build_critic_prompt
 from app.graph.prompts.reflection import REFLECTION_SYSTEM_PROMPT, build_reflection_prompt
@@ -72,11 +73,26 @@ _MAX_CONFIDENCE = 0.99
 # you want the pipeline to be — lower catches more marginal cases at the
 # cost of more re-research passes.
 UNVERIFIED_DISPUTED_RATIO_THRESHOLD = 0.5
+ACADEMIC_REPOS = {
+    "ncbi.nlm.nih.gov", "pmc.ncbi.nlm.nih.gov", "pubmed.ncbi.nlm.nih.gov",
+    "sciencedirect.com", "springer.com", "link.springer.com", "nature.com",
+    "arxiv.org", "ieee.org", "ieeexplore.ieee.org", "wiley.com",
+    "onlinelibrary.wiley.com", "bmj.com", "thelancet.com", "jamanetwork.com",
+    "frontiersin.org", "mdpi.com", "plos.org", "oup.com",
+}
 
 
 def _domain_of(url: str) -> str:
     host = urlparse(url).netloc.lower()
     return host[4:] if host.startswith("www.") else host
+
+
+def _source_key(url: str) -> str:
+    domain = _domain_of(url)
+    if any(domain == repo or domain.endswith(f".{repo}") for repo in ACADEMIC_REPOS):
+        path = unquote(urlparse(url).path).rstrip("/").lower()
+        return f"{domain}{path}"
+    return domain
 
 
 def _classify_claim(
@@ -88,11 +104,11 @@ def _classify_claim(
     same domain (or re-running the same wire copy) aren't independent
     corroboration of each other.
     """
-    independent_domains = {_domain_of(u) for u in supporting_urls}
+    independent_sources = {_source_key(u) for u in supporting_urls}
 
     if contradicting_urls:
         status = VerificationStatus.DISPUTED
-    elif len(independent_domains) >= 2:
+    elif len(independent_sources) >= 2:
         status = VerificationStatus.CORROBORATED
     else:
         status = VerificationStatus.UNVERIFIED
@@ -109,12 +125,35 @@ def _classify_claim(
     return status, confidence
 
 
-def _build_verified_claim(evidence: dict, docs_by_url: dict[str, SourceDoc]) -> VerifiedClaim | None:
+def _build_verified_claim(
+    evidence: dict,
+    docs_by_url: dict[str, SourceDoc],
+    draft_claims: list,
+) -> VerifiedClaim | None:
     primary_doc = docs_by_url.get(evidence["primary_source_url"])
     if primary_doc is None:
         return None  # already logged in LLMClient; defensive no-op here
 
-    supporting_urls = list(dict.fromkeys([evidence["primary_source_url"], *evidence["supporting_source_urls"]]))
+    matching_draft = next(
+        (
+            claim for claim in draft_claims
+            if claim.source_doc_id == primary_doc.id
+            and claim.claim_text.strip().lower() == evidence["claim_text"].strip().lower()
+        ),
+        next(
+            (claim for claim in draft_claims if claim.source_doc_id == primary_doc.id),
+            None,
+        ),
+    )
+    inherited_urls = matching_draft.supporting_urls if matching_draft else []
+    supporting_urls = [
+        url for url in list(dict.fromkeys([
+        *inherited_urls,
+        evidence["primary_source_url"],
+        *evidence["supporting_source_urls"],
+        ]))
+        if url in docs_by_url
+    ]
     contradicting_urls = evidence["contradicting_source_urls"]
 
     status, confidence = _classify_claim(supporting_urls, contradicting_urls, docs_by_url)
@@ -132,6 +171,7 @@ def _build_verified_claim(evidence: dict, docs_by_url: dict[str, SourceDoc]) -> 
         contradicting_source_ids=[docs_by_url[u].id for u in contradicting_urls],
         critic_notes=evidence.get("critic_notes", ""),
         adjusted_confidence=confidence,
+        supporting_urls=supporting_urls,
     )
 
 
@@ -161,6 +201,7 @@ def _fallback_verified_claims(state: GraphState) -> list[VerifiedClaim]:
                 contradicting_source_ids=[],
                 critic_notes="No LLM available for cross-source verification; carried over as single-source.",
                 adjusted_confidence=claim.confidence,
+                supporting_urls=claim.supporting_urls or [doc.url],
             )
         )
     return verified
@@ -238,6 +279,7 @@ def _assess_sub_questions(
 
 
 async def critic_node(state: GraphState) -> dict:
+    started_at = perf_counter()
     errors: list[str] = []
     verification_failed = False
     raw_source_docs = state.get("source_docs", [])
@@ -265,9 +307,13 @@ async def critic_node(state: GraphState) -> dict:
                     user_prompt=build_critic_prompt(deduped_docs),
                 )
                 docs_by_url = {doc.url: doc for doc in deduped_docs}
+                draft_claims = state.get("claims", [])
                 verified_claims = [
                     vc
-                    for vc in (_build_verified_claim(ev, docs_by_url) for ev in evidence_list)
+                    for vc in (
+                        _build_verified_claim(ev, docs_by_url, draft_claims)
+                        for ev in evidence_list
+                    )
                     if vc is not None
                 ]
             except Exception as exc:  # noqa: BLE001
@@ -318,4 +364,9 @@ async def critic_node(state: GraphState) -> dict:
     }
     if errors:
         result["errors"] = errors
+    logger.info(
+        "critic completed sources=%d verified_claims=%d reflection_targets=%d errors=%d elapsed_ms=%.1f",
+        len(deduped_docs), len(verified_claims), len(reflection_targets), len(errors),
+        (perf_counter() - started_at) * 1000,
+    )
     return result
