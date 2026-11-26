@@ -7,10 +7,8 @@ analytical angles — not near-duplicate rephrasings of the same question.
 """
 from __future__ import annotations
 
+from app.core.config import settings
 from app.models.schemas import ResearchAngle, ResearchMethod
-
-MIN_SUB_QUESTIONS = 2
-MAX_SUB_QUESTIONS = 4
 
 _ANGLE_GUIDE = """
 - factual            — core facts, definitions, background needed to understand the topic
@@ -29,28 +27,33 @@ _METHOD_GUIDE = """
 - both        — likely needs a narrative source AND a hard data point to answer well
 """.strip()
 
-SYSTEM_PROMPT = f"""You are the Planner agent in a multi-agent research system.
+def build_system_prompt() -> str:
+    """Build the planner prompt from the current question-count settings."""
+    min_questions = settings.planner_min_questions
+    max_questions = settings.planner_max_questions
+    return f"""You are the Planner agent in a multi-agent research system.
 
 Your ONLY job is to decompose a raw research query into a focused set of
 sub-questions that a downstream Researcher agent will investigate in
 parallel. You do not answer the query yourself and you do not invent facts.
 
-Match the number of sub-questions to how much the query actually needs:
+Return between {min_questions} and {max_questions} sub-questions, matching
+the number to how much the query actually needs:
 - A narrow query with a single well-defined answer (a specific fact, date,
-  definition, or number) needs only {MIN_SUB_QUESTIONS} sub-questions: the
-  core fact, plus one check on whether it's current/contested. Do NOT
+  definition, or number) needs only {min_questions} sub-questions: the
+  core fact plus distinct checks of its context and currentness. Do NOT
   invent comparative, stakeholder, or forecast angles just to hit a count —
   padding a simple factual query with manufactured angles makes the
   research worse, not more thorough.
 - A comparative, causal, or open-ended query genuinely benefits from more
-  angles — use up to {MAX_SUB_QUESTIONS} in those cases.
-- Never exceed {MAX_SUB_QUESTIONS} regardless of query complexity.
+  angles — use up to {max_questions} in those cases.
+- Never exceed {max_questions} regardless of query complexity.
 
 Example of right-sizing:
   Query: "What is the boiling point of nitrogen at sea level?"
-  Good (2 sub-questions): the value itself (factual), whether the standard
-    reference conditions have changed recently (current_status).
-  Bad (4+ sub-questions): adding "which industries use this" (stakeholder)
+  Good: the value itself (factual), its standard reference conditions
+    (current_status), and an independent check of authoritative references.
+  Bad: adding "which industries use this" (stakeholder)
     or "how does it compare to other gases" (comparative) — these are
     trivia tangents, not decomposition the query needs.
 

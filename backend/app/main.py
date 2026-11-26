@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from contextlib import asynccontextmanager
 from time import perf_counter
 
 from fastapi import FastAPI
@@ -10,11 +11,28 @@ from starlette.requests import Request
 from app.api.routes import auth, export, research, sessions, status, stream
 from app.core.config import settings
 from app.core.logging import configure_logging
+from app.graph.checkpointer import close_checkpointer, initialize_checkpointer
+from app.services.job_queue import get_job_queue
 
 configure_logging()
 logger = logging.getLogger(__name__)
 
-app = FastAPI(title=settings.app_name)
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    queue = get_job_queue()
+    await initialize_checkpointer()
+    try:
+        await queue.start()
+        yield
+    finally:
+        try:
+            await queue.stop()
+        finally:
+            await close_checkpointer()
+
+
+app = FastAPI(title=settings.app_name, lifespan=lifespan)
 
 
 @app.middleware("http")

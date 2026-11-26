@@ -4,13 +4,15 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import httpx
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 from sqlalchemy import text
 
+from app.auth.deps import OptionalCurrentUser, ensure_record_owner, record_owner_id
 from app.core.config import settings
 from app.db.session import get_engine
 from app.services.gemini_api import GeminiAPIClient
+from app.services.job_queue import get_job_queue
 from app.services.report_store import get_report_store
 from app.services.session_store import get_session_store
 from app.tools.vector_store import get_vector_store
@@ -42,6 +44,15 @@ class StatusResponse(BaseModel):
     overall_ok: bool
 
 
+class SessionStatusResponse(BaseModel):
+    session_id: str
+    status: str
+    stage: str
+    progress: int = 0
+    report_ready: bool = False
+    error: str | None = None
+
+
 @dataclass(slots=True)
 class _CheckResult:
     active: bool
@@ -60,12 +71,24 @@ def _endpoint_inventory() -> list[ApiEndpointStatus]:
         ApiEndpointStatus(
             method="POST",
             path="/research",
-            description="Run the research graph and persist the completed report.",
+            description="Enqueue a research run and persist its completed report.",
+            active=True,
+        ),
+        ApiEndpointStatus(
+            method="GET",
+            path="/research/{job_id}",
+            description="Read research job status.",
             active=True,
         ),
         ApiEndpointStatus(
             method="GET",
             path="/research/{job_id}/export",
+            description="Download a completed research report as a DOCX file.",
+            active=True,
+        ),
+        ApiEndpointStatus(
+            method="GET",
+            path="/export/{session_id}",
             description="Download a completed research report as a DOCX file.",
             active=True,
         ),
@@ -84,13 +107,19 @@ def _endpoint_inventory() -> list[ApiEndpointStatus]:
         ApiEndpointStatus(
             method="GET",
             path="/stream/{session_id}",
-            description="Streaming progress placeholder for a research session.",
+            description="Stream research progress events.",
             active=True,
         ),
         ApiEndpointStatus(
             method="GET",
             path="/status",
             description="List API routes and connection checks for the backend.",
+            active=True,
+        ),
+        ApiEndpointStatus(
+            method="GET",
+            path="/status/{session_id}",
+            description="Read status for a research session.",
             active=True,
         ),
     ]
@@ -221,4 +250,55 @@ async def get_status() -> StatusResponse:
         endpoints=_endpoint_inventory(),
         connections=connections,
         overall_ok=overall_ok,
+    )
+
+
+@router.get("/status/{session_id}", response_model=SessionStatusResponse)
+async def get_session_status(
+    session_id: str,
+    current_user: OptionalCurrentUser = None,
+) -> SessionStatusResponse:
+    job_record = get_job_queue().get_job(session_id)
+    if job_record is not None:
+        ensure_record_owner(job_record.user_id, current_user)
+        ensure_record_owner(
+            record_owner_id(get_session_store(), session_id),
+            current_user,
+        )
+        ensure_record_owner(
+            record_owner_id(get_report_store(), session_id),
+            current_user,
+        )
+        return SessionStatusResponse(
+            session_id=session_id,
+            status=job_record.status,
+            stage=job_record.stage,
+            progress=job_record.progress,
+            report_ready=job_record.report_ready,
+            error=job_record.error,
+        )
+
+    session_store = get_session_store()
+    report_store = get_report_store()
+    state = session_store.get(session_id)
+    report = report_store.get(session_id)
+    if state is None and report is None:
+        raise HTTPException(status_code=404, detail="Research session not found.")
+
+    ensure_record_owner(
+        record_owner_id(session_store, session_id) or (state or {}).get("user_id"),
+        current_user,
+    )
+    ensure_record_owner(record_owner_id(report_store, session_id), current_user)
+    state = state or {}
+    status = state.get("status", "completed" if report is not None else "unknown")
+    if status == "done":
+        status = "completed"
+    return SessionStatusResponse(
+        session_id=session_id,
+        status=status,
+        stage=state.get("stage", status),
+        progress=state.get("progress", 100 if report is not None else 0),
+        report_ready=report is not None,
+        error=state.get("error"),
     )

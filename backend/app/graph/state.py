@@ -1,10 +1,10 @@
 """
 Shared state schema passed between every node in the research graph.
 
-Only `source_docs` and `claims` use an additive reducer (`operator.add`)
-because they are the two fields written concurrently by parallel Researcher
-invocations (fanned out via LangGraph's `Send`). Every other field is written
-by exactly one node at a time, so plain last-write-wins is safe and simpler.
+`source_docs` and `claims` use additive reducers because they are written
+across research rounds. `processed_source_doc_ids` is additive as well so the
+claim-extraction node can identify only documents gathered in the current
+round, including after targeted reflection retries.
 """
 from __future__ import annotations
 
@@ -33,6 +33,7 @@ class GraphState(TypedDict, total=False):
     # --- research (written concurrently across fanned-out Researcher nodes) ---
     source_docs: Annotated[list[SourceDoc], operator.add]
     claims: Annotated[list[Claim], operator.add]
+    processed_source_doc_ids: Annotated[list[str], operator.add]
 
     # --- critique ---
     verified_claims: list[VerifiedClaim]
@@ -59,6 +60,7 @@ def initial_state(
         sub_questions=[],
         source_docs=[],
         claims=[],
+        processed_source_doc_ids=[],
         verified_claims=[],
         critic_feedback=[],
         open_questions=[],

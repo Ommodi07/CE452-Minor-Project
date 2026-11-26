@@ -22,6 +22,53 @@ _REQUEST_TIMEOUT_SECONDS = 30.0
 _REQUEST_SEMAPHORE = asyncio.Semaphore(2)
 
 
+# ---------------------------------------------------------------------------
+# Structured provider error — preserves HTTP status & Retry-After
+# ---------------------------------------------------------------------------
+
+class ProviderError(Exception):
+    """Raised when a provider returns a retryable or terminal HTTP error.
+
+    Attributes:
+        status_code: The HTTP status code from the upstream provider.
+        retry_after: Seconds to wait before retrying (from ``Retry-After``
+                     header), or *None* if the header was absent.
+        provider: ``"gemini"`` or ``"groq"``.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int,
+        retry_after: float | None = None,
+        provider: str,
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.retry_after = retry_after
+        self.provider = provider
+
+    @property
+    def is_rate_limit(self) -> bool:
+        return self.status_code == 429
+
+    @property
+    def is_server_error(self) -> bool:
+        return 500 <= self.status_code < 600
+
+
+def _parse_retry_after(response: httpx.Response) -> float | None:
+    """Extract ``Retry-After`` as seconds (int or HTTP-date → delta)."""
+    value = response.headers.get("retry-after")
+    if value is None:
+        return None
+    try:
+        return float(value)
+    except (ValueError, TypeError):
+        return None
+
+
 async def _sleep_before_retry() -> None:
     await asyncio.sleep(_RETRY_DELAY_SECONDS + random.uniform(0.0, 1.0))
 
@@ -103,8 +150,13 @@ class GeminiAPIClient:
                         )
                         await _sleep_before_retry()
 
-                response.raise_for_status()
-                return response.json()
+                # All retries exhausted — raise structured ProviderError
+                raise ProviderError(
+                    f"Gemini returned {response.status_code} after {_MAX_ATTEMPTS} attempts",
+                    status_code=response.status_code,
+                    retry_after=_parse_retry_after(response),
+                    provider="gemini",
+                )
 
     async def generate_json(
         self,
@@ -203,11 +255,11 @@ class GroqAPIClient:
                 json=payload,
             )
             if response.is_error:
-                detail = response.text[:1000]
-                raise httpx.HTTPStatusError(
-                    f"Groq returned {response.status_code}: {detail}",
-                    request=response.request,
-                    response=response,
+                raise ProviderError(
+                    f"Groq returned {response.status_code}: {response.text[:1000]}",
+                    status_code=response.status_code,
+                    retry_after=_parse_retry_after(response),
+                    provider="groq",
                 )
             result = response.json()
 

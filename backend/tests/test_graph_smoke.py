@@ -17,22 +17,24 @@ async def test_graph_runs_end_to_end_with_placeholders(monkeypatch):
         def is_configured(self):
             return False
 
-    from app.graph.nodes import researcher as researcher_module
+    from app.graph.nodes import critic, planner, researcher as researcher_module, writer
 
     monkeypatch.setattr(researcher_module, "web_search", fake_web_search)
     monkeypatch.setattr(researcher_module, "build_llm_client", lambda: _FakeLLMClient())
+    monkeypatch.setattr(planner, "build_llm_client", lambda: _FakeLLMClient())
+    monkeypatch.setattr(critic, "build_llm_client", lambda: _FakeLLMClient())
+    monkeypatch.setattr(writer, "build_llm_client", lambda: _FakeLLMClient())
 
     final_state = await graph.ainvoke(start, config={"configurable": {"thread_id": start["session_id"]}})
 
     assert final_state["status"] == "done"
     assert final_state["report"] is not None
     assert final_state["report"].session_id == "test-session"
-    # No GEMINI_API_KEY in test env:
-    # - planner falls back to its deterministic 4-sub-question set
-    # - researcher's web_search is mocked to stay deterministic
+    # LLM clients and web search are stubbed so this remains deterministic even
+    # when developer environment credentials are configured.
     # The point of this test is that the graph still completes cleanly end
     # to end rather than crashing — failures are recorded, not swallowed.
-    assert len(final_state["sub_questions"]) == 4
+    assert len(final_state["sub_questions"]) == 3
     assert final_state["source_docs"] == []
     assert final_state["claims"] == []
     assert len(final_state["errors"]) > 0
@@ -41,4 +43,4 @@ async def test_graph_runs_end_to_end_with_placeholders(monkeypatch):
         for e in final_state["errors"]
     )
     # Unanswered sub-questions should show up as report limitations, not be silently dropped.
-    assert len(final_state["report"].limitations) == 4
+    assert len(final_state["report"].limitations) == 3

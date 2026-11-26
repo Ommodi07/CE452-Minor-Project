@@ -28,7 +28,9 @@ def test_status_endpoint_lists_routes_and_connections(monkeypatch):
 
     endpoints = {item["path"]: item for item in payload["endpoints"]}
     assert "/health" in endpoints
-    assert endpoints["/research"]["description"].startswith("Run the research graph")
+    assert endpoints["/research"]["description"].startswith("Enqueue a research run")
+    assert "/status/{session_id}" in endpoints
+    assert "/export/{session_id}" in endpoints
     assert endpoints["/status"]["active"] is True
 
     connections = {item["name"]: item for item in payload["connections"]}

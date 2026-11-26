@@ -84,11 +84,11 @@ async def test_reflection_not_triggered_when_below_threshold(monkeypatch):
 
     # 1 unverified out of 3 (0.33 ratio) -> below the 0.5 threshold.
     evidence = [
-        {"claim_text": "Corroborated claim 1", "primary_source_url": doc_a.url,
+        {"claim_text": "Corroborated claim 1", "primary_source_url": doc_a.url, "supporting_quote": "content",
          "supporting_source_urls": [doc_b.url], "contradicting_source_urls": [], "critic_notes": ""},
-        {"claim_text": "Corroborated claim 2", "primary_source_url": doc_b.url,
+        {"claim_text": "Corroborated claim 2", "primary_source_url": doc_b.url, "supporting_quote": "content",
          "supporting_source_urls": [doc_a.url], "contradicting_source_urls": [], "critic_notes": ""},
-        {"claim_text": "Unverified claim", "primary_source_url": doc_c.url,
+        {"claim_text": "Unverified claim", "primary_source_url": doc_c.url, "supporting_quote": "content",
          "supporting_source_urls": [], "contradicting_source_urls": [], "critic_notes": ""},
     ]
     monkeypatch.setattr(critic_module, "build_llm_client", lambda: _FakeLLMClient(evidence))

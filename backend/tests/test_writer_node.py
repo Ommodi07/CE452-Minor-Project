@@ -277,3 +277,52 @@ async def test_writer_node_markdown_includes_title_sections_and_references(monke
     assert "## what is X?" in md
     assert "## References" in md
     assert "[Reuters article](https://reuters.com/x)" in md
+
+
+@pytest.mark.asyncio
+async def test_writer_triggers_one_repair_retry_on_schema_validation_failure(monkeypatch):
+    from app.services.llm_client import LLMClient
+
+    sub_question = _sub_question("what is X?")
+    doc = _doc("https://reuters.com/x", "Reuters article")
+    claim = VerifiedClaim(
+        source_doc_id=doc.id, sub_question_id=sub_question.id, claim_text="X is true",
+        confidence=0.6, supporting_excerpt="", verification_status=VerificationStatus.UNVERIFIED,
+        corroborating_source_ids=[], contradicting_source_ids=[], critic_notes="",
+        adjusted_confidence=0.6,
+    )
+
+    prompts_seen: list[str] = []
+
+    class _RetryingClient(LLMClient):
+        def __init__(self):
+            pass
+
+        @property
+        def is_configured(self) -> bool:
+            return True
+
+        async def _generate_json(self, *, system_prompt: str, user_prompt: str, max_output_tokens: int) -> dict:
+            prompts_seen.append(user_prompt)
+            if len(prompts_seen) == 1:
+                # Fails schema validation (too short / missing valid citations)
+                return {"executive_summary": "short", "cited_claim_ids": ["nonexistent-id"]}
+            return {
+                "executive_summary": "This is a valid synthesized executive summary based on verified claims.",
+                "cited_claim_ids": [claim.id],
+            }
+
+    monkeypatch.setattr(writer_module, "build_llm_client", lambda: _RetryingClient())
+
+    state = {
+        "session_id": "s1", "original_query": "what is X?", "sub_questions": [sub_question],
+        "verified_claims": [claim], "source_docs": [doc], "open_questions": [],
+    }
+    result = await writer_module.writer_node(state)
+
+    assert len(prompts_seen) == 2
+    assert "failed validation" in prompts_seen[1].lower()
+    assert result["report"].executive_summary == (
+        "This is a valid synthesized executive summary based on verified claims."
+    )
+    assert "errors" not in result

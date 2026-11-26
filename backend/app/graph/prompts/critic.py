@@ -34,6 +34,9 @@ quality flags). Your job has two parts:
    the one it came from). For each claim, report:
    - `primary_source_url`: the source whose excerpt most directly states
      the claim.
+   - `supporting_quote`: an exact verbatim substring copied word-for-word
+     from the primary source's excerpt/text that directly supports the claim.
+     Required for every claim.
    - `supporting_source_urls`: OTHER sources (besides the primary one) whose
      excerpts independently state the same underlying fact. Only include a
      url here if that source's excerpt actually supports the claim — do not
@@ -58,7 +61,7 @@ Rules:
   report the evidence (who supports, who contradicts).
 
 Return only valid JSON with this shape:
-{{"claims": [{{"claim_text": "...", "primary_source_url": "exact url", "supporting_source_urls": [], "contradicting_source_urls": [], "critic_notes": "..."}}]}}
+{{"claims": [{{"claim_text": "...", "primary_source_url": "exact url", "supporting_quote": "exact verbatim quote from source", "supporting_source_urls": [], "contradicting_source_urls": [], "critic_notes": "..."}}]}}
 Use exact URLs from the source list. If there are no supported claims, return
 {{"claims": []}}. Do not include Markdown or commentary outside the JSON object.
 """
@@ -68,7 +71,7 @@ def build_critic_prompt(source_docs: list[SourceDoc]) -> str:
     docs_block = "\n\n".join(
         f"- url: {doc.url}\n"
         f"  title: {doc.title}\n"
-        f"  excerpt: \"{doc.snippet}\"\n"
+        f"  excerpt: \"{doc.full_text or doc.snippet}\"\n"
         f"  quality_flags: {doc.quality_flags or 'none'}"
         for doc in source_docs
     )

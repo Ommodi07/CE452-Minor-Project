@@ -1,33 +1,27 @@
 """
 /research routes.
 
-For this skeleton, POST /research runs the graph synchronously to
-completion and returns the final Report. Once streaming is wired up
-(app/api/routes/stream.py), prefer POST /research to *start* a run and
-GET/WS /stream/{session_id} to watch node-by-node progress instead of
-blocking on the full ainvoke().
+POST /research enqueues a background research job and returns immediately
+with `job_id` (same as `session_id`) and `status="queued"`. Clients watch
+real-time progress via GET /stream/{job_id} or poll GET /research/{job_id}.
 
-The completed Report is also saved to the report store, keyed by
-session_id — this is what lets GET /research/{job_id}/export (see
-app/api/routes/export.py) retrieve it later. `job_id` and `session_id` are
-the same value today; kept as distinct names in the URL/store interface in
-case they diverge later (e.g. one session producing multiple export jobs).
+The completed Report is saved to the report store, keyed by job_id /
+session_id — this is what lets GET /research/{job_id}/export retrieve it later.
 """
 from __future__ import annotations
 
-import asyncio
 import logging
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException
-from fastapi.encoders import jsonable_encoder
 from pydantic import BaseModel, Field
-from sqlalchemy.exc import SQLAlchemyError
 
 from app.api.deps import get_graph
+from app.auth.deps import OptionalCurrentUser, ensure_record_owner, record_owner_id
 from app.core.config import settings
 from app.graph.state import initial_state
-from app.models.schemas import Report, ReportSection
+from app.models.schemas import Report
+from app.services.job_queue import get_job_queue
 from app.services.report_store import get_report_store
 from app.services.session_store import get_session_store
 
@@ -46,58 +40,25 @@ class ResearchRequest(BaseModel):
 
 
 class ResearchResponse(BaseModel):
+    job_id: str
     session_id: str
     status: str
+    stage: str = "queued"
+    progress: int = 0
+    message: str = "Queued for research"
+    error: str | None = None
     report_ready: bool = False
     report: Report | None = None
     open_questions: list[str] = []
     errors: list[str] = []
 
 
-def _static_report(session_id: str, query: str, error: Exception) -> Report:
-    message = (
-        "The research providers were unavailable, so this is a static fallback result. "
-        "Retry the request after configuring GEMINI_API_KEY or GROQ_API_KEY."
-    )
-    return Report(
-        session_id=session_id,
-        title=f"Research Report: {query}",
-        executive_summary=message,
-        sections=[
-            ReportSection(
-                heading=query,
-                content="No live sources could be collected for this request.",
-            )
-        ],
-        limitations=[f"Research pipeline failed: {error}"],
-        markdown=(
-            f"# Research Report: {query}\n\n{message}\n\n"
-            f"## {query}\n\nNo live sources could be collected for this request.\n"
-        ),
-    )
-
-
-def _persist_result(session_id: str, report: Report, state: dict) -> None:
-    get_report_store().save(session_id, report)
-    get_session_store().save(session_id, jsonable_encoder(state))
-
-
-async def _persist_completed_result(
-    session_id: str, report: Report, state: dict
-) -> list[str]:
-    try:
-        await asyncio.to_thread(_persist_result, session_id, report, state)
-    except SQLAlchemyError:
-        logger.exception("Could not persist completed research for session_id=%s", session_id)
-        return [
-            "research: persistence did not complete; the report is included in this response, "
-            "but later retrieval may be unavailable"
-        ]
-    return []
-
-
 @router.post("", response_model=ResearchResponse)
-async def run_research(request: ResearchRequest, graph=Depends(get_graph)) -> ResearchResponse:
+async def run_research(
+    request: ResearchRequest,
+    graph=Depends(get_graph),
+    current_user: OptionalCurrentUser = None,
+) -> ResearchResponse:
     session_id = request.session_id or uuid.uuid4().hex
 
     start_state = initial_state(
@@ -106,58 +67,85 @@ async def run_research(request: ResearchRequest, graph=Depends(get_graph)) -> Re
         max_iterations=request.max_iterations or settings.default_max_iterations,
     )
 
-    try:
-        final_state = await graph.ainvoke(
-            start_state,
-            config={"configurable": {"thread_id": session_id}},
+    record = get_job_queue().enqueue(
+        session_id,
+        graph,
+        start_state,
+        user_id=current_user.id if current_user is not None else None,
+    )
+    return ResearchResponse(
+        job_id=record.job_id,
+        session_id=record.session_id,
+        status=record.status,
+        stage=record.stage,
+        progress=record.progress,
+        message=record.message,
+        error=record.error,
+        report_ready=record.report_ready,
+        report=record.report,
+        open_questions=record.open_questions,
+        errors=record.errors,
+    )
+
+
+@router.get("/{job_id}", response_model=ResearchResponse)
+async def get_research_status(
+    job_id: str,
+    current_user: OptionalCurrentUser = None,
+) -> ResearchResponse:
+    record = get_job_queue().get_job(job_id)
+    if record is not None:
+        ensure_record_owner(record.user_id, current_user)
+        ensure_record_owner(
+            record_owner_id(get_session_store(), job_id),
+            current_user,
         )
-    except Exception as exc:  # noqa: BLE001 - surfaced to client as 500 below
-        logger.exception("Graph run failed for session_id=%s", session_id)
-        report = _static_report(session_id, request.query, exc)
-        fallback_state = {
-            "session_id": session_id,
-            "original_query": request.query,
-            "status": "fallback",
-            "report": report,
-            "open_questions": [request.query],
-            "errors": [f"research: live pipeline failed, used static fallback ({exc})"],
-        }
-        persistence_errors = await _persist_completed_result(
-            session_id, report, fallback_state
+        ensure_record_owner(
+            record_owner_id(get_report_store(), job_id),
+            current_user,
         )
         return ResearchResponse(
-            session_id=session_id,
-            status="fallback",
-            report_ready=True,
-            report=report,
-            open_questions=[request.query],
-            errors=[*fallback_state["errors"], *persistence_errors],
+            job_id=record.job_id,
+            session_id=record.session_id,
+            status=record.status,
+            stage=record.stage,
+            progress=record.progress,
+            message=record.message,
+            error=record.error,
+            report_ready=record.report_ready,
+            report=record.report,
+            open_questions=record.open_questions,
+            errors=record.errors,
         )
 
-    report = final_state.get("report")
-    if report is None:
-        error = RuntimeError("Research graph completed without producing a report.")
-        logger.error("Graph returned no report for session_id=%s; using static fallback", session_id)
-        report = _static_report(session_id, request.query, error)
-        final_state = {
-            **final_state,
-            "report": report,
-            "status": "fallback",
-            "errors": [
-                *final_state.get("errors", []),
-                "research: graph completed without a report, used static fallback",
-            ],
-        }
+    state = get_session_store().get(job_id)
+    report = get_report_store().get(job_id)
+    if state is None and report is None:
+        raise HTTPException(status_code=404, detail=f"Research job {job_id!r} not found.")
 
-    persistence_errors = await _persist_completed_result(session_id, report, final_state)
+    session_store = get_session_store()
+    report_store = get_report_store()
+    ensure_record_owner(
+        record_owner_id(session_store, job_id) or (state or {}).get("user_id"),
+        current_user,
+    )
+    ensure_record_owner(record_owner_id(report_store, job_id), current_user)
 
-    response_errors = [*final_state.get("errors", []), *persistence_errors]
-    response_status = "completed_with_warnings" if response_errors else "completed"
+    state = state or {}
+    raw_status = state.get("status", "completed" if report is not None else "unknown")
+    if raw_status == "done":
+        raw_status = "completed"
+
     return ResearchResponse(
-        session_id=session_id,
-        status=(response_status if final_state.get("status") == "done" else final_state.get("status", "error")),
+        job_id=job_id,
+        session_id=job_id,
+        status=raw_status,
+        stage=state.get("stage", raw_status),
+        progress=state.get("progress", 100 if report is not None else 0),
+        message=state.get("message", ""),
+        error=state.get("error"),
         report_ready=report is not None,
         report=report,
-        open_questions=final_state.get("open_questions", []),
-        errors=response_errors,
+        open_questions=state.get("open_questions", []),
+        errors=state.get("errors", []),
     )

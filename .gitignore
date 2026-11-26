@@ -30,6 +30,7 @@ dist/
 *.egg-info/
 
 # Local app data
+data/
 backend/.chroma/
 backend/chroma/
 *.db

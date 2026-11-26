@@ -164,6 +164,7 @@ async def test_batch_claim_extraction_maps_claims_in_one_call(monkeypatch):
     sq_one = _sub_question("What happened to A?")
     sq_two = _sub_question("What happened to B?")
     doc_one = _source_doc(sq_one, "https://example.com/a", "A source excerpt.")
+    doc_one.full_text = "Fetched page text with richer evidence."
     # A shared URL across questions must still map to each question's own doc ID.
     doc_two = _source_doc(sq_two, doc_one.url, "B source excerpt.")
     payload = {
@@ -200,6 +201,8 @@ async def test_batch_claim_extraction_maps_claims_in_one_call(monkeypatch):
     assert len(calls) == 1
     assert sq_one.id in calls[0]["user_prompt"]
     assert sq_two.id in calls[0]["user_prompt"]
+    assert "Fetched page text with richer evidence." in calls[0]["user_prompt"]
+    assert "A source excerpt." not in calls[0]["user_prompt"]
     assert len(result[sq_one.id]) == 1
     assert result[sq_one.id][0].source_doc_id == doc_one.id
     assert result[sq_one.id][0].sub_question_id == sq_one.id
@@ -250,7 +253,11 @@ async def test_researcher_uses_source_claim_fallback_when_extraction_fails(monke
             raise RuntimeError("batch/provider extraction failed")
 
     monkeypatch.setattr(researcher_module, "web_search", fake_web_search)
-    monkeypatch.setattr(researcher_module, "get_vector_store", lambda: None)
+
+    async def fake_web_fetch(_url):
+        return ""
+
+    monkeypatch.setattr(researcher_module, "web_fetch", fake_web_fetch)
     monkeypatch.setattr(researcher_module, "build_llm_client", lambda: _FailingLLM())
 
     result = await researcher_module.researcher_node(

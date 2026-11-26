@@ -1,7 +1,7 @@
 """
 Planner node.
 
-Decomposes `original_query` into 4-6 SubQuestions, each tagged with:
+Decomposes `original_query` into a configured number of SubQuestions, each tagged with:
   - `angle`            (factual / current_status / causal / comparative /
                          risk_controversy / stakeholder / forecast)
   - `research_method`  (web_search / api / both)
@@ -20,14 +20,14 @@ from __future__ import annotations
 import logging
 from time import perf_counter
 
+from app.core.config import settings
 from app.graph.prompts.planner import (
-    MAX_SUB_QUESTIONS,
-    MIN_SUB_QUESTIONS,
-    SYSTEM_PROMPT,
+    build_system_prompt,
     build_user_prompt,
 )
 from app.graph.state import GraphState
 from app.models.schemas import ResearchAngle, ResearchMethod, SubQuestion
+from app.services.job_queue import emit_progress, get_job_queue
 from app.services.llm_client import build_llm_client
 
 logger = logging.getLogger(__name__)
@@ -48,6 +48,8 @@ def _fallback_sub_questions(query: str) -> list[SubQuestion]:
          f"What factors are driving or causing: {query}?"),
         (ResearchAngle.RISK_CONTROVERSY, ResearchMethod.WEB_SEARCH,
          f"What are the key risks, criticisms, or controversies around: {query}?"),
+        (ResearchAngle.COMPARATIVE, ResearchMethod.WEB_SEARCH,
+         f"How does this compare with relevant alternatives or precedents: {query}?"),
     ]
     return [
         SubQuestion(
@@ -58,12 +60,19 @@ def _fallback_sub_questions(query: str) -> list[SubQuestion]:
             research_method=method,
             priority=1,
         )
-        for angle, method, text in fallback_specs
+        for angle, method, text in fallback_specs[:settings.planner_min_questions]
     ]
 
 
 def _clamp_and_dedupe(sub_questions: list[SubQuestion], query: str) -> list[SubQuestion]:
-    """Enforce the 4-6 count contract even if the model over/under-delivers."""
+    """Enforce the configured count contract even if the model over/under-delivers."""
+    min_questions = settings.planner_min_questions
+    max_questions = settings.planner_max_questions
+    if min_questions < 1 or max_questions < min_questions:
+        raise ValueError(
+            "Planner question limits must satisfy "
+            "1 <= PLANNER_MIN_QUESTIONS <= PLANNER_MAX_QUESTIONS."
+        )
     seen_text: set[str] = set()
     deduped: list[SubQuestion] = []
     for sq in sub_questions:
@@ -72,14 +81,14 @@ def _clamp_and_dedupe(sub_questions: list[SubQuestion], query: str) -> list[SubQ
             seen_text.add(key)
             deduped.append(sq)
 
-    if len(deduped) > MAX_SUB_QUESTIONS:
+    if len(deduped) > max_questions:
         # Keep the highest-priority (lowest number) ones, stable on original order.
-        deduped = sorted(deduped, key=lambda sq: sq.priority)[:MAX_SUB_QUESTIONS]
+        deduped = sorted(deduped, key=lambda sq: sq.priority)[:max_questions]
 
-    if len(deduped) < MIN_SUB_QUESTIONS:
+    if len(deduped) < min_questions:
         existing_angles = {sq.angle for sq in deduped}
         for filler in _fallback_sub_questions(query):
-            if len(deduped) >= MIN_SUB_QUESTIONS:
+            if len(deduped) >= min_questions:
                 break
             if filler.angle not in existing_angles:
                 deduped.append(filler)
@@ -90,6 +99,8 @@ def _clamp_and_dedupe(sub_questions: list[SubQuestion], query: str) -> list[SubQ
 
 async def planner_node(state: GraphState) -> dict:
     started_at = perf_counter()
+    session_id = state.get("session_id")
+    emit_progress(session_id, stage="planning", progress=10, message="Planning research sub-questions...")
     query = state["original_query"]
     llm_client = build_llm_client()
     errors: list[str] = []
@@ -98,7 +109,7 @@ async def planner_node(state: GraphState) -> dict:
         try:
             sub_questions = await llm_client.generate_sub_questions(
                 query=query,
-                system_prompt=SYSTEM_PROMPT,
+                system_prompt=build_system_prompt(),
                 user_prompt=build_user_prompt(query),
             )
         except Exception as exc:  # noqa: BLE001 - degrade gracefully, don't crash the run
@@ -109,7 +120,16 @@ async def planner_node(state: GraphState) -> dict:
         logger.info("Planner: GEMINI_API_KEY not configured, using fallback sub-questions.")
         sub_questions = _fallback_sub_questions(query)
 
-    sub_questions = _clamp_and_dedupe(sub_questions, query)[:4]
+    sub_questions = _clamp_and_dedupe(sub_questions, query)
+
+    if session_id:
+        get_job_queue().event_bus.set_research_total(session_id, len(sub_questions))
+        emit_progress(
+            session_id,
+            stage="planning",
+            progress=20,
+            message=f"Planned {len(sub_questions)} sub-questions",
+        )
 
     result: dict = {
         "sub_questions": sub_questions,

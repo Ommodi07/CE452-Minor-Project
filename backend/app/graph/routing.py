@@ -4,8 +4,8 @@ Routing functions used as conditional edges in the compiled graph.
 Two distinct kinds of routing happen here:
 
 1. Fan-out (`dispatch_researchers`): turns N pending SubQuestions into N
-   parallel Researcher invocations via LangGraph's `Send` primitive. This
-   runs on the edge FROM planner (and, on a replan loop, potentially again).
+   parallel search-node invocations via LangGraph's `Send` primitive. This
+   runs on the edge FROM planner and for targeted reflection retries.
 
 2. Fan-in decision (`route_after_critic`): a plain conditional edge that
    inspects critic output + iteration count to decide whether to loop back
@@ -21,17 +21,16 @@ from app.graph.state import GraphState
 
 def dispatch_researchers(state: GraphState) -> list[Send]:
     """
-    Fan-out edge: dispatch one Researcher invocation per pending SubQuestion.
+    Fan-out edge: dispatch one search invocation per pending SubQuestion.
 
-    Each Send carries its own scoped state (just `active_sub_question`, plus
-    identifiers the researcher needs) rather than the full GraphState, so
-    researchers can run truly in parallel without stepping on each other.
+    Each Send carries its own scoped state rather than the full GraphState,
+    so search nodes can run in parallel without stepping on each other.
     """
     pending = [sq for sq in state.get("sub_questions", []) if sq.status.value != "answered"]
 
     return [
         Send(
-            "researcher",
+            "researcher_search",
             {
                 "session_id": state["session_id"],
                 "original_query": state["original_query"],
@@ -73,7 +72,7 @@ def route_after_critic(state: GraphState) -> str | list[Send]:
         ]
         return [
             Send(
-                "researcher",
+                "researcher_search",
                 {
                     "session_id": state["session_id"],
                     "original_query": state["original_query"],

@@ -53,6 +53,7 @@ from app.graph.prompts.critic import CRITIC_SYSTEM_PROMPT, build_critic_prompt
 from app.graph.prompts.reflection import REFLECTION_SYSTEM_PROMPT, build_reflection_prompt
 from app.graph.state import GraphState
 from app.models.schemas import SourceDoc, SubQuestion, VerificationStatus, VerifiedClaim
+from app.services.job_queue import emit_progress
 from app.services.llm_client import LLMClient, build_llm_client
 from app.tools.dedup import dedupe_source_docs
 
@@ -125,6 +126,24 @@ def _classify_claim(
     return status, confidence
 
 
+def _normalize_ws(text: str) -> str:
+    return " ".join(text.split())
+
+
+def _verify_supporting_quote(quote: str, doc: SourceDoc | None) -> bool:
+    """Verify that *quote* (after whitespace normalization) appears verbatim
+    inside *doc*'s ``full_text`` or ``snippet``."""
+    if doc is None:
+        return False
+    normalized_quote = _normalize_ws(quote)
+    if not normalized_quote:
+        return False
+    for haystack in (doc.full_text or "", doc.snippet or ""):
+        if haystack and normalized_quote in _normalize_ws(haystack):
+            return True
+    return False
+
+
 def _build_verified_claim(
     evidence: dict,
     docs_by_url: dict[str, SourceDoc],
@@ -157,6 +176,29 @@ def _build_verified_claim(
     contradicting_urls = evidence["contradicting_source_urls"]
 
     status, confidence = _classify_claim(supporting_urls, contradicting_urls, docs_by_url)
+    supporting_quote = (evidence.get("supporting_quote") or "").strip()
+    critic_notes = evidence.get("critic_notes", "")
+
+    if status == VerificationStatus.CORROBORATED and not _verify_supporting_quote(
+        supporting_quote, primary_doc
+    ):
+        logger.warning(
+            "critic: quote verification failed for primary_source_url=%s; downgrading to UNVERIFIED",
+            evidence["primary_source_url"],
+        )
+        status = VerificationStatus.UNVERIFIED
+        credibility_scores = [
+            docs_by_url[u].credibility_score
+            for u in supporting_urls
+            if docs_by_url[u].credibility_score is not None
+        ]
+        avg_credibility = mean(credibility_scores) if credibility_scores else _DEFAULT_CREDIBILITY
+        confidence = round(
+            max(_MIN_CONFIDENCE, min(_MAX_CONFIDENCE, _BASE_CONFIDENCE_BY_STATUS[status] * avg_credibility)),
+            2,
+        )
+        note_suffix = "[Quote verification failed: supporting_quote not found in cited source]"
+        critic_notes = f"{critic_notes} {note_suffix}".strip()
 
     return VerifiedClaim(
         source_doc_id=primary_doc.id,
@@ -164,12 +206,13 @@ def _build_verified_claim(
         claim_text=evidence["claim_text"],
         confidence=confidence,
         supporting_excerpt=primary_doc.snippet,
+        supporting_quote=supporting_quote,
         verification_status=status,
         corroborating_source_ids=[
             docs_by_url[u].id for u in supporting_urls if u != evidence["primary_source_url"]
         ],
         contradicting_source_ids=[docs_by_url[u].id for u in contradicting_urls],
-        critic_notes=evidence.get("critic_notes", ""),
+        critic_notes=critic_notes,
         adjusted_confidence=confidence,
         supporting_urls=supporting_urls,
     )
@@ -280,6 +323,8 @@ def _assess_sub_questions(
 
 async def critic_node(state: GraphState) -> dict:
     started_at = perf_counter()
+    session_id = state.get("session_id")
+    emit_progress(session_id, stage="critiquing", progress=70, message="Evaluating and cross-checking claims...")
     errors: list[str] = []
     verification_failed = False
     raw_source_docs = state.get("source_docs", [])
@@ -364,6 +409,12 @@ async def critic_node(state: GraphState) -> dict:
     }
     if errors:
         result["errors"] = errors
+    emit_progress(
+        session_id,
+        stage="critiquing",
+        progress=80,
+        message=f"Verified {len(verified_claims)} claims",
+    )
     logger.info(
         "critic completed sources=%d verified_claims=%d reflection_targets=%d errors=%d elapsed_ms=%.1f",
         len(deduped_docs), len(verified_claims), len(reflection_targets), len(errors),

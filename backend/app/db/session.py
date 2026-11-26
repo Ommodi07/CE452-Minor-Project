@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import settings
@@ -41,4 +41,14 @@ def get_session_factory() -> sessionmaker[Session]:
 
 
 def init_db() -> None:
-    Base.metadata.create_all(bind=get_engine())
+    engine = get_engine()
+    Base.metadata.create_all(bind=engine)
+    inspector = inspect(engine)
+    with engine.begin() as connection:
+        for table_name in ("reports", "sessions"):
+            if table_name in inspector.get_table_names() and "user_id" not in {
+                column["name"] for column in inspector.get_columns(table_name)
+            }:
+                connection.execute(
+                    text(f"ALTER TABLE {table_name} ADD COLUMN user_id VARCHAR(128)")
+                )

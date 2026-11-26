@@ -91,11 +91,11 @@ class SourceDoc(BaseModel):
     url: str
     title: str
     snippet: str
+    # Bounded page text used for claim extraction when web fetching succeeds.
+    full_text: Optional[str] = None
     retrieved_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     source_type: SourceType = SourceType.OTHER
     credibility_score: Optional[float] = None
-    # Pointer to full text in a vector store / blob store. Full content is
-    # deliberately NOT inlined here to keep graph state (and checkpoints) small.
     content_ref: Optional[str] = None
 
     # --- source-quality metadata (populated by app/tools/quality.py) ---
@@ -118,10 +118,16 @@ class Claim(BaseModel):
 
 class VerifiedClaim(Claim):
     verification_status: VerificationStatus = VerificationStatus.UNVERIFIED
+    supporting_quote: str = ""
     corroborating_source_ids: list[str] = Field(default_factory=list)
     contradicting_source_ids: list[str] = Field(default_factory=list)
     critic_notes: str = ""
     adjusted_confidence: float = 0.5
+
+
+class WriterSummaryPayload(BaseModel):
+    executive_summary: str = Field(min_length=10)
+    cited_claim_ids: list[str] = Field(default_factory=list)
 
 
 class ReportSection(BaseModel):

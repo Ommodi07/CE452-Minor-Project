@@ -112,6 +112,7 @@ async def test_critic_node_corroborates_claim_from_two_independent_sources(monke
         {
             "claim_text": "Interest rates rose by 0.5%",
             "primary_source_url": doc_a.url,
+            "supporting_quote": "Rates rose 0.5%",
             "supporting_source_urls": [doc_b.url],
             "contradicting_source_urls": [],
             "critic_notes": "Both outlets report the same figure.",
@@ -140,6 +141,7 @@ async def test_critic_node_flags_gap_for_sub_question_with_no_claims(monkeypatch
         {
             "claim_text": "Some well-corroborated claim",
             "primary_source_url": doc_a.url,
+            "supporting_quote": "content",
             "supporting_source_urls": [doc_b.url],  # 2 independent domains -> CORROBORATED, not a reflection target
             "contradicting_source_urls": [],
             "critic_notes": "two independent outlets agree",
@@ -233,3 +235,66 @@ async def test_critic_node_handles_empty_source_docs():
 
     assert result["verified_claims"] == []
     assert sub_question.question_text in result["open_questions"]
+
+
+@pytest.mark.asyncio
+async def test_critic_accepts_claim_when_quote_matches_full_text_with_whitespace_normalization(monkeypatch):
+    sub_question = _sub_question()
+    doc_a = SourceDoc(
+        sub_question_id=sub_question.id,
+        url="https://reuters.com/story",
+        title="Reuters",
+        snippet="short snippet",
+        full_text="Central bank\n  raised   rates by 0.5%  yesterday.",
+        credibility_score=0.9,
+    )
+    doc_b = _doc("https://apnews.com/story", sub_question.id, snippet="Rates increased by 0.5%")
+
+    evidence = [
+        {
+            "claim_text": "Central bank raised rates by 0.5%",
+            "primary_source_url": doc_a.url,
+            "supporting_quote": "raised rates by 0.5% yesterday.",
+            "supporting_source_urls": [doc_b.url],
+            "contradicting_source_urls": [],
+            "critic_notes": "Both outlets report 0.5%.",
+        }
+    ]
+    monkeypatch.setattr(critic_module, "build_llm_client", lambda: _FakeLLMClient(evidence))
+
+    result = await critic_module.critic_node(
+        {"source_docs": [doc_a, doc_b], "sub_questions": [sub_question], "claims": []}
+    )
+
+    assert len(result["verified_claims"]) == 1
+    vc = result["verified_claims"][0]
+    assert vc.verification_status == VerificationStatus.CORROBORATED
+    assert vc.supporting_quote == "raised rates by 0.5% yesterday."
+
+
+@pytest.mark.asyncio
+async def test_critic_downgrades_claim_when_supporting_quote_is_hallucinated(monkeypatch):
+    sub_question = _sub_question()
+    doc_a = _doc("https://reuters.com/story", sub_question.id, snippet="Rates remained unchanged at 4%.")
+    doc_b = _doc("https://apnews.com/story", sub_question.id, snippet="Rates held steady.")
+
+    evidence = [
+        {
+            "claim_text": "Rates rose by 2.0%",
+            "primary_source_url": doc_a.url,
+            "supporting_quote": "Rates surged by 2.0% overnight",  # hallucinated quote
+            "supporting_source_urls": [doc_b.url],
+            "contradicting_source_urls": [],
+            "critic_notes": "Claimed corroboration.",
+        }
+    ]
+    monkeypatch.setattr(critic_module, "build_llm_client", lambda: _FakeLLMClient(evidence))
+
+    result = await critic_module.critic_node(
+        {"source_docs": [doc_a, doc_b], "sub_questions": [sub_question], "claims": []}
+    )
+
+    assert len(result["verified_claims"]) == 1
+    vc = result["verified_claims"][0]
+    assert vc.verification_status == VerificationStatus.UNVERIFIED
+    assert "Quote verification failed" in vc.critic_notes

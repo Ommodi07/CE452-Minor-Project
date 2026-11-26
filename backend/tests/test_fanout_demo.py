@@ -1,10 +1,10 @@
 """
-Demonstrates the fan-out/fan-in mechanics end to end:
+Demonstrates the search fan-out and batch-extraction fan-in end to end:
 
-  planner -> Send() dispatches one researcher invocation per SubQuestion
-          -> researchers run in parallel, each scoped to its own SubQuestion
-          -> critic (static edge) only runs once all parallel branches finish
-          -> source_docs / claims / errors accumulate via operator.add reducers
+  planner -> Send() dispatches one search invocation per SubQuestion
+          -> searches run in parallel, each scoped to its own SubQuestion
+          -> one batch claim extraction runs after all searches finish
+          -> critic runs after batch claims are merged
 
 This test fixes the planner's output (rather than relying on its own
 fallback) so we can control exactly how many sub-questions fan out, and with
@@ -20,7 +20,7 @@ from app.graph import nodes as _nodes_pkg  # noqa: F401 (ensures package import 
 from app.graph.graph import get_compiled_graph
 from app.graph.nodes import researcher as researcher_module
 from app.graph.state import initial_state
-from app.models.schemas import ResearchAngle, ResearchMethod, SubQuestion
+from app.models.schemas import Claim, ResearchAngle, ResearchMethod, SubQuestion
 
 
 def _fixed_sub_questions(query: str) -> list[SubQuestion]:
@@ -57,15 +57,39 @@ async def test_fan_out_dispatches_one_researcher_per_sub_question_and_merges_res
         call_log.append(f"api_lookup:{sub_question.question_text[:10]}")
         return [{"url": f"https://api.example.com/{sub_question.id}", "title": "API result", "snippet": "42"}]
 
+    async def fake_web_fetch(_url):
+        return ""
+
     class _FakeLLMClient:
-        is_configured = False  # forces the fallback claim-extraction path (no network needed)
+        is_configured = True
+
+        def __init__(self):
+            self.batch_calls = []
+
+        async def extract_claims_batch(self, *, sub_questions_with_docs, system_prompt):
+            self.batch_calls.append(sub_questions_with_docs)
+            return {
+                sub_question.id: [
+                    Claim(
+                        source_doc_id=doc.id,
+                        sub_question_id=sub_question.id,
+                        claim_text=doc.snippet,
+                        supporting_urls=[doc.url],
+                    )
+                    for doc in docs
+                ]
+                for sub_question, docs in sub_questions_with_docs
+            }
+
+    llm_client = _FakeLLMClient()
 
     import app.graph.graph as graph_module
 
     monkeypatch.setattr(graph_module, "planner_node", fake_planner_node)
     monkeypatch.setattr(researcher_module, "web_search", fake_web_search)
     monkeypatch.setattr(researcher_module, "api_lookup", fake_api_lookup)
-    monkeypatch.setattr(researcher_module, "build_llm_client", lambda: _FakeLLMClient())
+    monkeypatch.setattr(researcher_module, "web_fetch", fake_web_fetch)
+    monkeypatch.setattr(researcher_module, "build_llm_client", lambda: llm_client)
 
     # Graph is built fresh here (not the cached singleton) so the monkeypatched
     # planner_node is actually wired into the compiled graph's node table.
@@ -74,15 +98,19 @@ async def test_fan_out_dispatches_one_researcher_per_sub_question_and_merges_res
     start = initial_state(session_id="fanout-test", query=query, max_iterations=1)
     final_state = await graph.ainvoke(start)
 
-    # 3 sub-questions dispatched in parallel via Send -> 3 researcher calls total.
+    # 3 sub-questions dispatched in parallel via Send -> 3 search calls total.
     # WEB_SEARCH -> 1 web_search call. API -> 1 api_lookup call (succeeds, no web_search fallback).
     # BOTH -> both a web_search AND an api_lookup call.
     assert sum(c.startswith("web_search") for c in call_log) == 2  # WEB_SEARCH sub-question + BOTH sub-question
     assert sum(c.startswith("api_lookup") for c in call_log) == 2  # API sub-question + BOTH sub-question
 
-    # Fan-in: source_docs/claims from all 3 parallel branches ended up merged
-    # into one shared list (this is the operator.add reducer doing its job) —
-    # not overwritten by whichever branch finished last.
+    # The batch extractor runs once, after all search branches complete.
+    assert len(llm_client.batch_calls) == 1
+    assert {sq.id for sq, _docs in llm_client.batch_calls[0]} == {
+        sq.id for sq in final_state["sub_questions"]
+    }
+
+    # Fan-in: all branch sources and the single batch's claims are preserved.
     assert len(final_state["source_docs"]) == 4  # 1 + 1 + 2 (BOTH produces 2 docs)
     assert len(final_state["claims"]) == 4  # fallback path: 1 claim per doc with non-empty snippet
 

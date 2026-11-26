@@ -37,7 +37,9 @@ Rules:
 5. If there are sub-questions with no findings at all, briefly note that
    the report is incomplete on those points.
 
-Respond with the summary text only — no heading, no preamble.
+Return ONLY valid JSON with this exact shape:
+{{"executive_summary": "...", "cited_claim_ids": ["claim_id_1", "claim_id_2"]}}
+Only include claim IDs that actually appear in the input claims list. Do not include Markdown fences or commentary outside the JSON object.
 """
 
 
@@ -48,7 +50,7 @@ def build_writer_prompt(
     open_questions: list[str],
 ) -> str:
     claims_block = (
-        "\n".join(f"- [{c.verification_status.value}] {c.claim_text}" for c in verified_claims)
+        "\n".join(f"- (id={c.id}) [{c.verification_status.value}] {c.claim_text}" for c in verified_claims)
         or "(no claims were found)"
     )
     gaps_block = "\n".join(f"- {q}" for q in open_questions) or "(none)"

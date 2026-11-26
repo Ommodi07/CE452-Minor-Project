@@ -16,12 +16,17 @@ from app.models.schemas import Report
 class InMemoryReportStore:
     def __init__(self):
         self._reports: dict[str, Report] = {}
+        self._owners: dict[str, str | None] = {}
 
-    def save(self, job_id: str, report: Report) -> None:
+    def save(self, job_id: str, report: Report, user_id: str | None = None) -> None:
         self._reports[job_id] = report
+        self._owners[job_id] = user_id
 
     def get(self, job_id: str) -> Report | None:
         return self._reports.get(job_id)
+
+    def get_owner_id(self, job_id: str) -> str | None:
+        return self._owners.get(job_id)
 
 
 class PostgresReportStore:
@@ -29,11 +34,14 @@ class PostgresReportStore:
         init_db()
         self._repo = ReportRepo()
 
-    def save(self, job_id: str, report: Report) -> None:
-        self._repo.save(job_id, report)
+    def save(self, job_id: str, report: Report, user_id: str | None = None) -> None:
+        self._repo.save(job_id, report, user_id=user_id)
 
     def get(self, job_id: str) -> Report | None:
         return self._repo.get(job_id)
+
+    def get_owner_id(self, job_id: str) -> str | None:
+        return self._repo.get_owner_id(job_id)
 
 
 @lru_cache(maxsize=1)

@@ -34,7 +34,9 @@ from app.models.schemas import (
     SubQuestion,
     VerificationStatus,
     VerifiedClaim,
+    WriterSummaryPayload,
 )
+from app.services.job_queue import emit_progress
 from app.services.llm_client import build_llm_client
 
 logger = logging.getLogger(__name__)
@@ -161,6 +163,8 @@ def _assemble_markdown(report: Report, sections_markdown: list[str], references_
 
 async def writer_node(state: GraphState) -> dict:
     started_at = perf_counter()
+    session_id = state.get("session_id")
+    emit_progress(session_id, stage="writing", progress=85, message="Synthesizing final research report...")
     original_query = state["original_query"]
     sub_questions = state.get("sub_questions", [])
     verified_claims = state.get("verified_claims", [])
@@ -190,16 +194,36 @@ async def writer_node(state: GraphState) -> dict:
     errors: list[str] = []
     llm_client = build_llm_client()
     if llm_client.is_configured:
+        valid_claim_ids = {c.id for c in verified_claims}
+
+        def _validate_citations(payload: WriterSummaryPayload) -> None:
+            invalid = [cid for cid in payload.cited_claim_ids if cid not in valid_claim_ids]
+            if invalid:
+                raise ValueError(f"Invalid cited_claim_ids: {invalid}")
+
         try:
-            executive_summary = await asyncio.wait_for(
-                llm_client.complete(
-                    system_prompt=WRITER_SYSTEM_PROMPT,
-                    user_prompt=build_writer_prompt(
-                        original_query, sub_questions, verified_claims, open_questions
-                    ),
-                ),
-                timeout=settings.writer_timeout_seconds,
+            prompt = build_writer_prompt(
+                original_query, sub_questions, verified_claims, open_questions
             )
+            if hasattr(llm_client, "complete_structured"):
+                structured = await asyncio.wait_for(
+                    llm_client.complete_structured(
+                        system_prompt=WRITER_SYSTEM_PROMPT,
+                        user_prompt=prompt,
+                        schema=WriterSummaryPayload,
+                        validator=_validate_citations,
+                    ),
+                    timeout=settings.writer_timeout_seconds,
+                )
+                executive_summary = structured.executive_summary
+            else:
+                executive_summary = await asyncio.wait_for(
+                    llm_client.complete(
+                        system_prompt=WRITER_SYSTEM_PROMPT,
+                        user_prompt=prompt,
+                    ),
+                    timeout=settings.writer_timeout_seconds,
+                )
         except asyncio.TimeoutError:
             logger.warning(
                 "Writer executive summary timed out after %.1f seconds; "
@@ -235,6 +259,7 @@ async def writer_node(state: GraphState) -> dict:
     result: dict = {"report": report, "status": "done"}
     if errors:
         result["errors"] = errors
+    emit_progress(session_id, stage="writing", progress=95, message="Finalizing report...")
     logger.info(
         "writer completed sections=%d verified_claims=%d errors=%d elapsed_ms=%.1f",
         len(sections), len(verified_claims), len(errors), (perf_counter() - started_at) * 1000,
